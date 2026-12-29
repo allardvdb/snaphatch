@@ -141,7 +141,9 @@ check "keeps PAPERLESS_CA"               grep -qx 'PAPERLESS_CA=/etc/ca.pem' "$(
 check "device without the quotes"        grep -qx 'SCANNER_DEVICE=fujitsu:ScanSnap iX500:1' "$(conf keep)"
 check "writes the header once"           [ "$(grep -cE '^# (Scanner|snaphatch) configuration' "$(conf keep)")" -eq 1 ]
 check "config is private"                [ "$(stat -c %a "$(conf keep)")" = 600 ]
-check "unit reads the config"            grep -qx 'EnvironmentFile=-%h/.config/snaphatch/snaphatch.conf' "$WORK/keep/.config/systemd/user/snaphatch.service"
+# Values in the environment win over the file, so they would go stale
+check "unit leaves the settings to the scripts" bash -c "! grep -q '^EnvironmentFile=' '$WORK/keep/.config/systemd/user/snaphatch.service'"
+check "installs every script file"       bash -c "for f in '$ROOT'/snaphatch-*.sh; do [ -f '$WORK/keep/.local/lib/snaphatch/'\$(basename \"\$f\") ] || exit 1; done"
 # systemd reads the file on every start; nothing is pushed into the session
 check "pushes nothing to the session"    bash -c "! grep -q set-environment '$WORK/keep-systemctl'"
 check "restarts the service"             grep -qx -- '--user restart snaphatch.service' "$WORK/keep-systemctl"

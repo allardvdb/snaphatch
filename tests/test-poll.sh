@@ -1,141 +1,162 @@
 #!/bin/bash
-# test-poll.sh - Tests for how ../snaphatch-poll reads snaphatch-scan's output
-#
-# Sources snaphatch-poll (which then only defines its functions) and checks
-# the parsing of `Done:` lines, the choice of error line, markup escaping and
-# what happens when the scanner stops answering.
-# No scanner needed.
+# test-poll.sh - Tests for the scan button: counting presses and choosing a
+# profile (../snaphatch-poll). Sourcing it only defines its functions.
 # Run: just test   (or: bash tests/test-poll.sh)
 
 set -u
-
 TEST_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=../snaphatch-poll
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+source "$TEST_DIR/fakes.sh"
+export XDG_CONFIG_HOME="$WORK/config" XDG_STATE_HOME="$WORK/state"
+unset SNAPHATCH_CONFIG BUTTON_SINGLE BUTTON_DOUBLE BUTTON_TRIPLE SCANNER_DEVICE
 source "$TEST_DIR/../snaphatch-poll"
+CONF="$XDG_CONFIG_HOME/snaphatch/snaphatch.conf"
 
-PASS=0
-FAIL=0
-
-check() {
-    local name=$1; shift
-    if "$@"; then
-        echo "  ok   $name"
-        PASS=$((PASS + 1))
-    else
-        echo "  FAIL $name"
-        FAIL=$((FAIL + 1))
-    fi
+# The button: STATES lists what the next checks read, 50 ms apart; then "no".
+# Checks run in subshells, so the position is kept in a file.
+states() { printf '%s\n' "$@" > "$WORK/states"; }
+get_button_state() {
+    local state
+    sleep 0.05
+    state=$(head -1 "$WORK/states")
+    sed -i 1d "$WORK/states"
+    echo "${state:-no}"
 }
+# presses WANT STATE... - the first press was seen; these follow
+presses() { local want=$1; shift; states "$@"; same "$(count_presses)" "$want"; }
+settings() { printf '%s\n' "$@" > "$CONF"; }
 
-# check_eq NAME EXPECTED ACTUAL
-check_eq() {
-    if [ "$2" = "$3" ]; then
-        check "$1" true
-    else
-        check "$1" false
-        echo "       expected: $2"
-        echo "       got:      $3"
-    fi
-}
+profile docs FORMAT=pdf
+profile pics FORMAT=jpg
 
-echo "Done line:"
-check_eq "API mode file name" "scan-2026-10-29-132116.pdf" \
-    "$(done_target "Done: scan-2026-10-29-132116.pdf (3 pages, 4.8M) uploaded to Paperless")"
-check_eq "path with spaces" "/home/me/Documents/scanner-inbox/tax return 2025.pdf" \
-    "$(done_target "Done: /home/me/Documents/scanner-inbox/tax return 2025.pdf (2 pages, 1.1M)")"
-check_eq "only the Done line" "a b.pdf" \
-    "$(done_target $'Scanned 2 page(s)\nDone: a b.pdf (2 pages, 900K)\nWaiting...')"
+echo "Counting presses:"
+settings BUTTON_SINGLE=docs BUTTON_DOUBLE=pics
+check "one"                       presses 1 no no
+check "two"                       presses 2 no yes no
+check "two, right after another"  presses 2 yes no
+check "three"                     presses 3 no yes no no yes
+check "more count as three"       presses 3 yes yes yes yes
+check "slow taps still belong together" presses 3 no no no no no no yes no no no no no no yes
+check "a failed check is not a press" presses 1 error error
+settings BUTTON_SINGLE=docs
+states yes yes
+START=$EPOCHREALTIME
+check "only one when double and triple are unused" same "$(count_presses)" 1
+check "and no waiting"            [ $((${EPOCHREALTIME/./} - ${START/./})) -lt 200000 ]
 
-echo "Error line:"
-check_eq "own message over server body" "Upload failed (HTTP 500)" \
-    "$(error_message $'Uploading to Paperless...\nUpload failed (HTTP 500)\n<p>Server error</p>')"
-check_eq "scanimage error via scan" "Error: scanimage exited with status 9" \
-    "$(error_message $'scanimage: sane_start: Document feeder jammed\nError: scanimage exited with status 9')"
-check_eq "falls back to any error line" "ocrmypdf: error: bad input" \
-    "$(error_message $'Running OCR...\nocrmypdf: error: bad input')"
-check_eq "generic when nothing matches" "Something went wrong during scanning" \
-    "$(error_message 'Running OCR...')"
+echo "Choosing the profile:"
+settings BUTTON_SINGLE=docs BUTTON_DOUBLE=pics
+check "single"                    same "$(gesture_profile 1 2>/dev/null)" docs
+check "double"                    same "$(gesture_profile 2 2>/dev/null)" pics
+check "triple unset: as single"   same "$(gesture_profile 3 2>/dev/null)" docs
+settings BUTTON_SINGLE=pics BUTTON_DOUBLE=gone
+check "changed settings apply at once" same "$(gesture_profile 1 2>/dev/null)" pics
+check "a deleted profile: as single"   same "$(gesture_profile 2 2>/dev/null)" pics
+check "and says so"               grep -q "gone" <(gesture_profile 2 2>&1 >/dev/null)
+settings BUTTON_SINGLE=gone
+check "single deleted: no profile" same "$(gesture_profile 1 2>/dev/null)" ""
+settings
+check "nothing set: no profile"   same "$(gesture_profile 1 2>/dev/null)" ""
 
-echo "Kept scan:"
-check_eq "path from the error line" "/home/me/Documents/scanner-inbox/failed/my scan.pdf" \
-    "$(kept_file $'Upload failed (HTTP 500)\nError: upload to Paperless failed (HTTP 500); scan kept as /home/me/Documents/scanner-inbox/failed/my scan.pdf')"
-check_eq "nothing when not kept" "" \
-    "$(kept_file $'Error: scanimage exited with status 9')"
+settings BUTTON_SINGLE=docs BUTTON_DOUBLE=:nothing
+check "a press can do nothing"    same "$(gesture_profile 2)" :nothing
 
-echo "Removed pages:"
-check_eq "removed: folder from the line" "/home/me/.local/state/snaphatch/removed" \
-    "$(removed_dir $'Scanned 6 page(s)\nRemoved 3 blank page(s), kept in /home/me/.local/state/snaphatch/removed\nDone: a.pdf (3 pages, 1M)')"
-check_eq "removed: path with spaces" "/home/me/my state/snaphatch/removed" \
-    "$(removed_dir 'Removed 1 blank page(s), kept in /home/me/my state/snaphatch/removed')"
-check_eq "removed: nothing when none removed" "" \
-    "$(removed_dir $'Scanned 2 page(s)\nDone: a.pdf (2 pages, 1M)')"
-
-echo "Markup:"
-check_eq "escapes & < >" "Tom &amp; Jerry &lt;b&gt;.pdf" \
-    "$(echo "Tom & Jerry <b>.pdf" | escape_markup)"
+echo "Presses during a scan:"
+states no yes no yes no no no
+drain_presses
+check "are dropped"               same "$(get_button_state)" no
 
 echo "A scanner that stops answering:"
-STUCK=$(mktemp -d)
-mkdir -p "$STUCK/bin"
-printf '#!/bin/bash\necho "$*" >> "%s/poll-notify"\n' "$STUCK" > "$STUCK/bin/notify-send"
-chmod +x "$STUCK/bin/notify-send"
-USB_DEVICES="$STUCK/usb"
+USB_DEVICES="$WORK/usb"
 mkdir -p "$USB_DEVICES/3-1" "$USB_DEVICES/3-2"
 echo "Some mouse" > "$USB_DEVICES/3-1/product"
 printf 'ScanSnap S1500\n' > "$USB_DEVICES/3-2/product"
 echo 04c5 > "$USB_DEVICES/3-2/idVendor"; echo 3 > "$USB_DEVICES/3-2/busnum"; echo 41 > "$USB_DEVICES/3-2/devnum"
-printf '#!/bin/bash\necho "$*" >> "%s/resets"\n' "$STUCK" > "$STUCK/bin/usbreset"
-cat > "$STUCK/bin/stuck" <<'EOF'
+printf '#!/bin/bash\necho "$*" >> "%s/resets"\n' "$WORK" > "$WORK/bin/usbreset"
+cat > "$WORK/bin/stuck" <<'EOF'
 #!/bin/bash
 [ -n "${SANE_DEBUG_FUJITSU:-}" ] && echo "[fujitsu] WARNING: Brain-dead scanner. Hitting with stick" >&2
 echo "scanimage: open of device failed: Invalid argument" >&2; exit 1
 EOF
-cat > "$STUCK/bin/busy" <<'EOF'
+cat > "$WORK/bin/busy" <<'EOF'
 #!/bin/bash
 echo "[sanei_usb] sanei_usb_open: libusb complained: Resource busy" >&2; exit 1
 EOF
-chmod +x "$STUCK"/bin/{usbreset,stuck,busy}
+chmod +x "$WORK"/bin/{usbreset,stuck,busy}
 # fails SCANIMAGE N - that many failed checks in a row, with this scanimage
 fails() {
-    cp "$STUCK/bin/$1" "$STUCK/bin/scanimage"
-    printf '' > "$STUCK/resets"; printf '' > "$STUCK/poll-notify"
+    cp "$WORK/bin/$1" "$WORK/bin/scanimage"
+    printf '' > "$WORK/resets"; printf '' > "$WORK/poll-notify"
     scanner_answers
-    for _ in $(seq "$2"); do PATH="$STUCK/bin:$PATH" scanner_failed >/dev/null; done
+    for _ in $(seq "$2"); do PATH="$WORK/bin:$PATH" RUN=poll scanner_failed >/dev/null; done
 }
 DEVICE=fake
 fails stuck 1
-check_eq "a stuck scanner is reset at once" "003/041" "$(cat "$STUCK/resets")"
-check_eq "without bothering anyone yet" "" "$(cat "$STUCK/poll-notify")"
-printf '' > "$STUCK/resets"
-scanner_answers; cp "$STUCK/bin/busy" "$STUCK/bin/scanimage"; PATH="$STUCK/bin:$PATH" scanner_failed >/dev/null
-cp "$STUCK/bin/stuck" "$STUCK/bin/scanimage"; PATH="$STUCK/bin:$PATH" scanner_failed >/dev/null
-check_eq "also when only the second check shows it" "003/041" "$(cat "$STUCK/resets")"
+check "a stuck scanner is reset at once"         same "$(cat "$WORK/resets")" "003/041"
+check "without bothering anyone yet"             same "$(cat "$WORK/poll-notify")" ""
+printf '' > "$WORK/resets"
+scanner_answers; cp "$WORK/bin/busy" "$WORK/bin/scanimage"; PATH="$WORK/bin:$PATH" scanner_failed >/dev/null
+cp "$WORK/bin/stuck" "$WORK/bin/scanimage"; PATH="$WORK/bin:$PATH" scanner_failed >/dev/null
+check "also when only the second check shows it" same "$(cat "$WORK/resets")" "003/041"
 fails stuck 9
-check_eq "but not over and over" 1 "$(wc -l < "$STUCK/resets")"
+check "but not over and over"                    same "$(wc -l < "$WORK/resets")" 1
 fails stuck 12
-check_eq "it says so, once, if that doesn't help" 1 "$(grep -c 'not responding' "$STUCK/poll-notify")"
+check "it says so, once, if that doesn't help"   same "$(grep -c 'not responding' "$WORK/poll-notify")" 1
 fails busy 12
-check_eq "one in use by another program is left alone" "" "$(cat "$STUCK/resets" "$STUCK/poll-notify")"
-rm -rf "$STUCK"
+check "one in use by another program is left alone" same "$(cat "$WORK/resets" "$WORK/poll-notify")" ""
+settings NOTIFICATIONS=none
+fails stuck 12
+check "no notification when they are off"        same "$(cat "$WORK/poll-notify")" ""
 
-echo "No supported scanner:"
-# Run the poll script with a scanimage that lists nothing and a sleep that
-# returns at once; it should give up after its retries and exit 0, so systemd
-# doesn't restart it forever
-FAKE=$(mktemp -d)
-cat > "$FAKE/scanimage" <<EOF
-#!/bin/sh
-echo "\$*" >> "$FAKE/scanimage-calls"
+# The whole script with a scanner that sees two taps, and a stub scan
+echo "Button to scan:"
+cp "$TEST_DIR"/../snaphatch-{poll,config.sh,caps.sh} "$WORK/"
+cat > "$WORK/snaphatch-scan" <<EOF
+#!/bin/bash
+echo "\$SNAPHATCH_SOURCE \$*" >> "$WORK/scans"
 EOF
-printf '#!/bin/sh\nexit 0\n' > "$FAKE/sleep"
-chmod +x "$FAKE/scanimage" "$FAKE/sleep"
-env -u SCANNER_DEVICE SNAPHATCH_CONFIG="$FAKE/none.conf" PATH="$FAKE:$PATH" bash "$TEST_DIR/../snaphatch-poll" > "$FAKE/out" 2>&1
-STATUS=$?
-check_eq "exits 0" 0 "$STATUS"
-check_eq "retries detection 15 times" 15 "$(grep -c '^-L$' "$FAKE/scanimage-calls")"
-check "says why it stops" grep -q "not polling" "$FAKE/out"
-rm -rf "$FAKE"
+chmod +x "$WORK/snaphatch-scan"
+cat > "$WORK/bin/scanimage" <<EOF
+#!/bin/bash
+echo x >> "$WORK/checks"
+state=no
+# Settling at the start takes a while; then two taps
+case \$(wc -l < "$WORK/checks") in 8 | 11) state=yes ;; esac
+echo '    --resolution 50..600dpi (in steps of 1) [600]'
+echo "    --scan[=(yes|no)] [\$state] [hardware]"
+EOF
+settings SCANNER_DEVICE=fake BUTTON_SINGLE=docs BUTTON_DOUBLE=pics
+PATH="$WORK/bin:$PATH" bash "$WORK/snaphatch-poll" > "$WORK/poll-out" 2>&1 &
+POLL=$!
+wait_for "$WORK/scans" .
+check "two taps scan once, with the double-press profile" same "$(cat "$WORK/scans")" "button --profile pics"
+check "remembers what the scanner can do" grep -qx 'RESOLUTION=range 50 600 1' "$WORK/state/snaphatch/capabilities"
+kill "$POLL"; wait "$POLL"
+check "stopping exits 143" same "$?" 143
 
-echo
-echo "$PASS passed, $FAIL failed"
-[ "$FAIL" -eq 0 ]
+echo "Button to nothing:"
+rm -f "$WORK/scans" "$WORK/checks"
+settings SCANNER_DEVICE=fake BUTTON_SINGLE=docs BUTTON_DOUBLE=:nothing
+PATH="$WORK/bin:$PATH" bash "$WORK/snaphatch-poll" > "$WORK/poll-out" 2>&1 &
+POLL=$!
+wait_for "$WORK/poll-out" 'does nothing'
+kill "$POLL"; wait "$POLL"
+check "says so, and doesn't scan" not test -e "$WORK/scans"
+
+# The whole script, with a scanimage that never lists a ScanSnap
+echo "No supported scanner:"
+cat > "$WORK/bin/scanimage" <<EOF
+#!/bin/sh
+echo x >> "$WORK/tries"
+echo "device \\\`v4l:/dev/video0' is a Noname webcam"
+EOF
+printf '#!/bin/sh\n' > "$WORK/bin/sleep"
+chmod +x "$WORK/bin/sleep"
+settings
+PATH="$WORK/bin:$PATH" timeout 20 bash "$TEST_DIR/../snaphatch-poll" > "$WORK/none-out" 2>&1
+check "exits 0"                    same "$?" 0
+check "retries detection 15 times" same "$(wc -l < "$WORK/tries")" 15
+check "says why it stops"          grep -q 'not supported' "$WORK/none-out"
+
+finish

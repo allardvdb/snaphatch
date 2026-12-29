@@ -1,176 +1,223 @@
 #!/bin/bash
-# snaphatch-scan - Quick scan from a Fujitsu ScanSnap (part of snaphatch)
+# snaphatch-scan - Scan from a Fujitsu ScanSnap (part of snaphatch)
+#
+# Usage: snaphatch-scan [--profile ID] [name]
 #
 # Works with any ScanSnap model supported by the SANE fujitsu backend
 # (iX500, S1500, etc.) — device is auto-detected from `scanimage -L`.
 #
-# Three modes (determined by environment variables):
-#   Paperless API mode:    PAPERLESS_URL and PAPERLESS_TOKEN set
-#                          → uploads PDF to Paperless-ngx via API
-#   Paperless folder mode: PAPERLESS_CONSUME_DIR set
-#                          → writes PDF directly to consume folder
-#   Local mode:            none of the above set
-#                          → runs OCR locally, saves to <documents>/snaphatch/
+# A profile (~/.config/snaphatch/profiles/ID.conf) says what to make and where
+# it goes. Without one: one PDF per scan, with both sides of every sheet and
+# blank sides removed, delivered depending on the settings:
+#   PAPERLESS_URL and PAPERLESS_TOKEN set → uploaded to Paperless-ngx
+#   PAPERLESS_CONSUME_DIR set             → written to the consume folder
+#   none of these                         → OCR, saved to <documents>/snaphatch/
 #
-# Features:
-# - A4 page size with bleed margin for edge-to-edge capture
-# - Duplex (both sides)
-# - Color scan with optional auto-grayscale conversion (COLOR_DETECT)
-# - Blank page removal that ignores bleed-through from the other side
-# - Multi-page batch to single JPEG-compressed PDF
+# Every attempt is recorded (snaphatch-history.sh), and only one runs at a time.
 #
-# The page-processing functions can be sourced for testing (tests/test-scan.sh);
-# the scan itself only runs when this file is executed.
+# The functions can be sourced for testing (tests/test-scan.sh); the scan
+# itself only runs when this file is executed.
 
-# The config parser lives next to this script, also when installed
+# The other files live next to this script, also when installed
 SNAPHATCH_LIB="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=snaphatch-config.sh
 source "$SNAPHATCH_LIB/snaphatch-config.sh"
-# Before the defaults below, which would otherwise shadow the file's values
+# Before any defaults, which would otherwise shadow the file's values
 load_config
+# shellcheck source=snaphatch-caps.sh
+source "$SNAPHATCH_LIB/snaphatch-caps.sh"
+# shellcheck source=snaphatch-history.sh
+source "$SNAPHATCH_LIB/snaphatch-history.sh"
+# shellcheck source=snaphatch-desktop.sh
+source "$SNAPHATCH_LIB/snaphatch-desktop.sh"
+# shellcheck source=snaphatch-image.sh
+source "$SNAPHATCH_LIB/snaphatch-image.sh"
 
-# Pixels darker than this (% of white) count as ink. Bleed-through from the
-# other side of the sheet is light gray and stays above it.
-INK_LEVEL=50
-# A page with less ink than this (% of the page) is blank
-BLANK_THRESHOLD="${BLANK_THRESHOLD:-0.02}"
-# A pixel with more chroma than this (%) counts as colored ...
-CHROMA_LEVEL=15
-# ... and a page with more colored pixels than this (% of the page) is color
-COLOR_THRESHOLD=0.5
-# Border (% per side) ignored by blank and color detection: scanner edge shadows
-SHAVE=3
 RESOLUTION=300
-JPEG_QUALITY="${JPEG_QUALITY:-85}"
+# Not set here: load_profile would take it for a value from the environment
+DEFAULT_JPEG_QUALITY=85
 # Removed blank pages are kept this many days, in case detection was wrong
 REMOVED_KEEP_DAYS=30
 
-# Percentage of the page covered by ink
-ink_percent() {
-    magick "$1" -colorspace Gray -shave "${SHAVE}%x${SHAVE}%" \
-        -threshold "${INK_LEVEL}%" -negate -format "%[fx:mean*100]" info:
-}
-
-is_blank() {
-    local ink
-    ink=$(ink_percent "$1") || return 1
-    awk -v ink="$ink" -v max="$BLANK_THRESHOLD" 'BEGIN { exit !(ink < max) }'
-}
-
-# Chroma, not HSL saturation: near-white pixels with a faint paper tint have a
-# high HSL saturation, which made every page look like color
-is_color() {
-    local colored
-    colored=$(magick "$1" -shave "${SHAVE}%x${SHAVE}%" -colorspace HCL \
-        -channel G -separate +channel -threshold "${CHROMA_LEVEL}%" \
-        -format "%[fx:mean*100]" info:) || return 1
-    awk -v c="$colored" -v min="$COLOR_THRESHOLD" 'BEGIN { exit !(c > min) }'
-}
-
-# make_pdf OUT PAGE... - one JPEG-compressed PDF from the page images.
-# The density sets the PDF page size (A4 at the scan resolution); without
-# -alpha off an alpha channel would be embedded as an extra mask image.
+# make_pdf OUT PAGE... - one PDF from the page images: JPEG-compressed, or
+# lossless fax compression for black and white. The density sets the PDF page
+# size; without -alpha off an alpha channel would be embedded as an extra mask.
 make_pdf() {
     local out=$1; shift
-    magick "$@" -alpha off -units PixelsPerInch -density "$RESOLUTION" \
-        -compress JPEG -quality "$JPEG_QUALITY" "$out"
+    local compress=(-compress JPEG -quality "${JPEG_QUALITY:-$DEFAULT_JPEG_QUALITY}")
+    [ "${COLOR:-}" = bw ] && compress=(-compress Group4)
+    magick "$@" -alpha off -units PixelsPerInch -density "$RESOLUTION" "${compress[@]}" "$out"
+}
+
+# combine OUT PAGE... - one multi-page TIFF, as input for the OCR programs.
+# BigTIFF: an ordinary one can't exceed 4 GB, about 40 color sides at 600 dpi.
+combine() {
+    local out=$1; shift
+    magick "$@" -alpha off -units PixelsPerInch -density "$RESOLUTION" -compress LZW "tiff64:$out"
+}
+
+# make_document STEM PAGE... - turn pages into one document, STEM.<extension>
+make_document() {
+    local stem=$1; shift
+    local density=(-alpha off -units PixelsPerInch -density "$RESOLUTION") compress=LZW
+    case $FORMAT in
+        pdf)
+            if [ "$OCR" != true ]; then
+                make_pdf "$stem.pdf" "$@"
+                return
+            fi
+            # Lossless JBIG2 only: lossy JBIG2 can swap look-alike digits
+            local deskew=()
+            [ "$STRAIGHTEN" = true ] && deskew=(--deskew)
+            combine "$stem.combined.tiff" "$@" &&
+                ocrmypdf "$stem.combined.tiff" "$stem.pdf" -l "$OCR_LANGS" "${deskew[@]}" \
+                    --clean -O 3 --jpeg-quality "$OCR_JPEG_QUALITY" &&
+                rm "$stem.combined.tiff"
+            return
+            ;;
+        text)
+            read_text "$stem.txt" "$@"
+            return
+            ;;
+        tiff)
+            [ "$COLOR" = bw ] && compress=Group4
+            magick "$@" "${density[@]}" -compress "$compress" "$stem.tiff"
+            ;;
+        jpg | png)
+            # A sheet as one image: the front above the back
+            magick "$@" -background white -gravity center -append +repage \
+                "${density[@]}" -quality "$([ "$FORMAT" = jpg ] && echo "$JPEG_QUALITY" || echo 95)" "$stem.$FORMAT"
+            ;;
+    esac || return 1
+    [ "$OCR" != true ] || read_text "$stem.txt" "$@"
+}
+
+# read_text OUT PAGE... - the text on the pages
+read_text() {
+    local out=$1; shift
+    combine "$out.tiff" "$@" && tesseract "$out.tiff" stdout -l "$OCR_LANGS" > "$out" && rm "$out.tiff"
 }
 
 # curl options for the Paperless API: verify TLS, with PAPERLESS_CA if set,
-# and give up on an unreachable or hanging server instead of waiting forever
+# and give up on an unreachable or hanging server instead of waiting forever.
+# The token goes in on stdin: any user can read a command's arguments.
 paperless_curl() {
     local ca_args=()
     [ -n "${PAPERLESS_CA:-}" ] && ca_args=(--cacert "$PAPERLESS_CA")
-    curl -s --connect-timeout 10 --max-time 300 "${ca_args[@]}" \
-        -H "Authorization: Token $PAPERLESS_TOKEN" "$@"
+    printf 'Authorization: Token %s\n' "$PAPERLESS_TOKEN" |
+        curl -s --connect-timeout 10 --max-time 300 "${ca_args[@]}" -H @- "$@"
 }
 
-# report_error MESSAGE - print an error line and remember it for the final
-# notification of a standalone run
+# upload FILE NAME - send one file to Paperless as NAME; UPLOAD_ERROR says what
+# went wrong
+upload() {
+    local response code body curl_exit=0 name=$2
+    name=${name//\\/\\\\}
+    name=${name//\"/\\\"}
+    response=$(paperless_curl -w "\n%{http_code}" -F "document=@\"$1\";filename=\"$name\"" \
+        "$PAPERLESS_URL/api/documents/post_document/") || curl_exit=$?
+    code=$(echo "$response" | tail -1)
+    [ "$code" = 200 ] && return 0
+    # HTTP 000: no response (unreachable, TLS error, timeout); curl's exit code
+    # says which
+    [ "$code" = 000 ] && code="000, curl exit $curl_exit"
+    UPLOAD_ERROR="HTTP $code"
+    echo "Upload failed ($UPLOAD_ERROR)"
+    body=$(echo "$response" | sed '$d')
+    [ -z "$body" ] || echo "$body"
+    return 1
+}
+
+# unique_path DIR NAME EXT - a path that doesn't exist yet: NAME, NAME-2, ...
+unique_path() {
+    local path="$1/$2.$3" n=2
+    while [ -e "$path" ]; do
+        path="$1/$2-$n.$3"
+        n=$((n + 1))
+    done
+    echo "$path"
+}
+
+# store FILE DIR NAME - copy FILE to DIR under a free name, printed. It gets
+# its final name only when complete, as Paperless may be watching the folder.
+store() {
+    local ext=${1##*.} path part
+    path=$(unique_path "$2" "$3" "$ext")
+    part="$2/.$3.$$.part"
+    if cp "$1" "$part" 2>/dev/null && mv "$part" "$path"; then
+        echo "$path"
+    else
+        rm -f "$part" 2>/dev/null
+        return 1
+    fi
+}
+
+# report_error MESSAGE - print an error line and remember it for the record
+# and the notification
 LAST_ERROR=""
 report_error() {
     LAST_ERROR=$1
     echo "$1"
 }
 
-# keep_failed REASON [PDF] - a scan is never lost: move PDF to FAILED_DIR, or
-# make one there from the scanned pages, report where it is and exit 1
-keep_failed() {
-    local reason=$1 pdf=${2:-} kept n=2
-    # KEPT_FILE: for the "Open folder" action of the final notification
-    mkdir -p "$FAILED_DIR"
-    kept="$FAILED_DIR/$FILENAME.pdf"
-    while [ -e "$kept" ]; do
-        kept="$FAILED_DIR/$FILENAME-$n.pdf"
-        n=$((n + 1))
-    done
-    if [ -n "$pdf" ] && [ -f "$pdf" ]; then
-        mv "$pdf" "$kept"
-    elif ! make_pdf "$kept" "$WORKDIR"/page-*.tiff; then
-        report_error "Error: $reason; the scanned pages could not be kept either"
-        exit 1
+# save_pages - store a PDF of the scanned pages in FAILED_DIR and record it.
+# KEPT says where they are. What can't be saved stays in the work folder.
+save_pages() {
+    local page path pages=("$WORKDIR"/page-*.tiff) good=() bad=()
+    if ! make_pdf "$WORKDIR/pages.pdf" "${pages[@]}"; then
+        # Perhaps one page can't be read: save the others
+        for page in "${pages[@]}"; do
+            if magick "$page" null: 2>/dev/null; then good+=("$page"); else bad+=("$page"); fi
+        done
+        if [ "${#good[@]}" -eq 0 ] || ! make_pdf "$WORKDIR/pages.pdf" "${good[@]}"; then
+            keep_workdir "${pages[@]}"
+            return
+        fi
     fi
-    KEPT_FILE=$kept
-    report_error "Error: $reason; scan kept as $kept"
+    if mkdir -p "$FAILED_DIR" && path=$(store "$WORKDIR/pages.pdf" "$FAILED_DIR" "$FILENAME"); then
+        history_add_file "$path"
+        KEPT="scan kept as $path"
+        [ "${#bad[@]}" -eq 0 ] || keep_workdir "${bad[@]}"
+    else
+        keep_workdir "${pages[@]}"
+    fi
+}
+
+# keep_workdir FILE... - the files can't be saved anywhere else, so leave them
+KEPT=""
+KEEP_WORKDIR=false
+keep_workdir() {
+    local file
+    KEEP_WORKDIR=true
+    KEPT+="${KEPT:+; }$# file(s) that could not be saved are still in $WORKDIR"
+    for file in "$@"; do history_add_file "$file"; done
+}
+
+# keep_failed REASON [INDEX...] - a scan is never lost: put those DOCUMENTS, or
+# else a PDF of the scanned pages, in FAILED_DIR, say where, and exit 1
+keep_failed() {
+    local reason=$1 i path first="" count=0 left=(); shift
+    [ $# -gt 0 ] || save_pages
+    for i in "$@"; do
+        if mkdir -p "$FAILED_DIR" && path=$(store "${DOCUMENTS[i]}" "$FAILED_DIR" "${NAMES[i]}"); then
+            history_add_file "$path"
+            count=$((count + 1))
+            [ -n "$first" ] || first=$path
+        else
+            left+=("${DOCUMENTS[i]}")
+        fi
+    done
+    [ "$count" -eq 0 ] || KEPT="scan kept as $first"
+    [ "$count" -le 1 ] || KEPT+=" and $((count - 1)) more"
+    [ "${#left[@]}" -eq 0 ] || keep_workdir "${left[@]}"
+    report_error "Error: $reason; $KEPT"
     exit 1
 }
 
-# Progress notifications update a single popup in place by reusing a
-# server-assigned notification ID.
-#
-# Why not a hardcoded -r ID: the freedesktop Notifications spec says servers
-# should replace an existing notification "with no flicker or other visual
-# cues". KDE Plasma implements this strictly — so a -r ID that doesn't match
-# a currently-live popup causes the update to land silently in the history
-# panel. Using --print-id on the first call captures a fresh, live ID from
-# the server; subsequent -r calls update the visible popup.
-#
-# When run by snaphatch-poll, NOTIFY_ID is set in the environment (empty if
-# its first notify-send failed): the poll script sent the first "Starting
-# scan…" popup and sends the final one, so `scan` only updates it. On a
-# standalone run, `scan` creates the popup itself and replaces it with a final
-# notification on exit (notify_finish), so it does not stay up forever.
-#
-# No -u low on updates: GNOME Shell never banners low-urgency notifications
-# and keeps a replaced notification's old urgency when deciding whether to
-# show it, so the final "Scan Complete" would land silently in the drawer.
-notify_progress() {
-    if [ "$NOTIFY_OWNER" = self ] && [ -z "${NOTIFY_ID:-}" ]; then
-        # -t 0 so the popup stays visible across long stages (otherwise it
-        # hits the ~5s default timeout and later -r updates land silently in
-        # notification history)
-        NOTIFY_ID=$(notify-send --print-id -t 0 -i scanner "$1" "$2" 2>/dev/null) || NOTIFY_ID=""
-    elif [ -n "${NOTIFY_ID:-}" ]; then
-        notify-send -r "$NOTIFY_ID" -t 0 -i scanner "$1" "$2" 2>/dev/null || true
-    fi
-}
-
-# notify_finish STATUS - final notification for a standalone run, with the
-# default timeout so it expires. A failure shows the error line (escaped:
-# notification servers render markup) and, when the scan was kept, an
-# "Open folder" action.
-notify_finish() {
-    [ "$NOTIFY_OWNER" = self ] && [ -n "${NOTIFY_ID:-}" ] || return 0
-    if [ "$1" -eq 0 ]; then
-        notify-send -r "$NOTIFY_ID" -i scanner "Scan Complete" \
-            "Finished, see the terminal for details" 2>/dev/null || true
-        return 0
-    fi
-    local body
-    body=$(printf '%s' "${LAST_ERROR:-See the terminal for details}" \
-        | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
-    if [ -n "${KEPT_FILE:-}" ]; then
-        # With an action notify-send waits for a click, so don't make the
-        # terminal wait for it
-        (
-            ACTION=$(notify-send -r "$NOTIFY_ID" -u critical -i dialog-error \
-                --action="folder=Open folder" "Scan Failed" "$body" 2>/dev/null)
-            [ "$ACTION" = folder ] && xdg-open "$(dirname "$KEPT_FILE")"
-        ) >/dev/null 2>&1 &
-    else
-        notify-send -r "$NOTIFY_ID" -u critical -i dialog-error "Scan Failed" \
-            "$body" 2>/dev/null || true
-    fi
+# stage BODY [TITLE] - show progress in the popup and the record
+stage() {
+    history_set STAGE "$1"
+    notify_progress "${2:-Processing}" "$1"
 }
 
 # A manual run can't open the scanner while snaphatch-poll holds it with its
@@ -178,7 +225,7 @@ notify_finish() {
 # Not when the service itself runs scan: stopping it would kill this scan too.
 PAUSED_SERVICE=false
 pause_service() {
-    [ "$NOTIFY_OWNER" = self ] || return 0
+    [ "${SNAPHATCH_SOURCE:-}" != button ] || return 0
     grep -q '/snaphatch\.service$' /proc/self/cgroup 2>/dev/null && return 0
     command -v systemctl >/dev/null || return 0
     systemctl --user is-active --quiet snaphatch.service 2>/dev/null || return 0
@@ -204,242 +251,460 @@ documents_dir() {
     echo "$dir"
 }
 
-# Options the connected scanner supports, from `scanimage -A` (set in main);
-# different ScanSnap models expose different options (e.g. --overscan and
-# --prepick exist on iX500 but not S1500).
-SCANNER_OPTS=""
-has_opt() {
-    echo "$SCANNER_OPTS" | grep -E "^ *--$1([ =[]|$)" \
-        | grep -qvE '\[(inactive|read-only|hardware)\]'
+# on_exit STATUS - runs however the scan ends
+on_exit() {
+    local status=$1 actions=() what
+    # Being stopped twice must not interrupt this
+    trap '' TERM INT HUP
+    set +e
+    if [ "$status" -ne 0 ] && [ -z "$LAST_ERROR" ]; then
+        if compgen -G "$WORKDIR/page-*.tiff" >/dev/null; then
+            save_pages
+            report_error "Error: the scan was interrupted; $KEPT"
+        else
+            report_error "Error: the scan was interrupted"
+        fi
+    fi
+    [ -z "$WORKDIR" ] || [ "$KEEP_WORKDIR" = true ] || rm -rf "$WORKDIR"
+    if [ "$status" -eq 0 ]; then
+        history_set STATUS "done" STAGE "" END "$(date +%s)"
+        case $DELIVERY in
+            paperless-api) what="Sent $FILENAME to Paperless"; actions=(paperless) ;;
+            paperless-folder) what="Saved $FILENAME for Paperless" ;;
+            *)
+                what="Saved $(basename "${HISTORY_FILES[0]}")"
+                [ "${#HISTORY_FILES[@]}" -le 1 ] || what="Saved ${#HISTORY_FILES[@]} files"
+                actions=(open folder)
+                ;;
+        esac
+        if [ "$BLANK_PAGES" -gt 0 ]; then
+            what+=" ($BLANK_PAGES blank page(s) removed)"
+            actions+=(removed)
+        fi
+        final_notification "Scan Complete" "$what" "${actions[@]}"
+    else
+        history_set STATUS failed STAGE "" ERROR "$LAST_ERROR" END "$(date +%s)"
+        [ "${#HISTORY_FILES[@]}" -eq 0 ] || actions=(folder)
+        # An empty feeder needs no investigation
+        [[ "$LAST_ERROR" == "No pages"* ]] || actions+=(log)
+        final_notification "Scan Failed" "$LAST_ERROR" "${actions[@]}"
+    fi
+    resume_service
+}
+
+# apply_settings - the profile's values (SNAPHATCH_*), or the defaults
+apply_settings() {
+    FORMAT=${SNAPHATCH_FORMAT:-pdf}
+    SIDES=${SNAPHATCH_SIDES:-both}
+    SKIP_BLANK=${SNAPHATCH_SKIP_BLANK:-true}
+    STRAIGHTEN=${SNAPHATCH_STRAIGHTEN:-true}
+    CROP=${SNAPHATCH_CROP:-auto}
+    ROTATE=${SNAPHATCH_ROTATE:-auto}
+    OCR_LANGS=${SNAPHATCH_OCR_LANGS:-${OCR_LANGS:-nld+eng}}
+    OCR_JPEG_QUALITY=${SNAPHATCH_JPEG_QUALITY:-60}
+    JPEG_QUALITY=${SNAPHATCH_JPEG_QUALITY:-${JPEG_QUALITY:-$DEFAULT_JPEG_QUALITY}}
+    RESOLUTION=${SNAPHATCH_RESOLUTION:-300}
+    case $FORMAT in
+        jpg | png) SPLIT=${SNAPHATCH_IMAGE_SPLIT:-side} ;;
+        *) SPLIT=${SNAPHATCH_SPLIT:-batch} ;;
+    esac
+
+    # COLOR_DETECT=false: gray without looking, to save time
+    COLOR=${SNAPHATCH_COLOR:-}
+    if [ -z "$COLOR" ]; then
+        COLOR=auto
+        [ "${COLOR_DETECT:-true}" = true ] || COLOR=gray
+    fi
+
+    DELIVERY=${SNAPHATCH_DELIVERY:-}
+    if [ -z "$DELIVERY" ]; then
+        if [ -n "${PAPERLESS_URL:-}" ] && [ -n "${PAPERLESS_TOKEN:-}" ]; then
+            DELIVERY=paperless-api
+        elif [ -n "${PAPERLESS_CONSUME_DIR:-}" ]; then
+            DELIVERY=paperless-folder
+        else
+            DELIVERY=folder
+        fi
+    fi
+    # Paperless does its own OCR; other files get none unless asked
+    OCR=${SNAPHATCH_OCR:-}
+    # The text beside an image would be a document of its own there
+    [ "$DELIVERY" = folder ] || [ "$FORMAT" = pdf ] || OCR=false
+    if [ -z "$OCR" ]; then
+        OCR=false
+        [ "$DELIVERY" = folder ] && [ "$FORMAT" = pdf ] && OCR=true
+    fi
+    if [ "$DELIVERY" = paperless-api ] && { [ -z "${PAPERLESS_URL:-}" ] || [ -z "${PAPERLESS_TOKEN:-}" ]; }; then
+        report_error "Error: this profile sends to Paperless, but its address and token are not set"
+        return 1
+    fi
+    if [ "$DELIVERY" = paperless-folder ] && [ -z "${PAPERLESS_CONSUME_DIR:-}" ]; then
+        report_error "Error: this profile saves to the Paperless folder, but that is not set"
+        return 1
+    fi
+}
+
+# check_settings - values that can also come from snaphatch.conf or the
+# environment, checked before any paper is fed
+check_settings() {
+    if ! [[ "$JPEG_QUALITY" =~ ^[1-9][0-9]?$|^100$ ]]; then
+        report_error "Error: JPEG_QUALITY must be 1 to 100 (not '$JPEG_QUALITY')"
+    elif ! [[ "$OCR_LANGS" =~ ^[A-Za-z0-9_]+(\+[A-Za-z0-9_]+)*$ ]]; then
+        report_error "Error: OCR_LANGS must be language codes joined by + (not '$OCR_LANGS')"
+    elif ! [[ "$BLANK_THRESHOLD" =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]]; then
+        report_error "Error: BLANK_THRESHOLD must be a number, such as 0.02 (not '$BLANK_THRESHOLD')"
+    else
+        return 0
+    fi
+    return 1
+}
+
+# shorten NAME BYTES - as many whole characters of it as fit in BYTES
+shorten() {
+    local name=${1:0:$2}
+    fits() { local LC_ALL=C; [ "${#name}" -le "$1" ]; }
+    until fits "$2"; do name=${name%?}; done
+    echo "$name"
+}
+
+# file_name [NAME] - the name without extension: NAME, or the profile's pattern
+file_name() {
+    local name=${1:-${SNAPHATCH_FILENAME:-scan-\{date\}-\{time\}}}
+    if [ -z "${1:-}" ]; then
+        name=${name//"{date}"/"$(date '+%Y-%m-%d')"}
+        name=${name//"{time}"/"$(date '+%H%M%S')"}
+        name=${name//"{profile}"/"${SNAPHATCH_NAME:-scan}"}
+    fi
+    # A name, not a path, and not a hidden file
+    name=${name//\//-}
+    while [[ "$name" == .* ]]; do name=${name#.}; done
+    # File systems allow 255 bytes; leave room for numbers and the extension
+    shorten "${name:-scan}" 200
 }
 
 main() {
+    local profile="" name="" problem
     set -e
 
-    if [ -n "${NOTIFY_ID+set}" ]; then
-        NOTIFY_OWNER=parent
-    else
-        NOTIFY_OWNER=self
-    fi
+    WORKDIR="" BLANK_PAGES=0 DELIVERY=folder FILENAME=scan
+    OUT_DIR="$(documents_dir)/snaphatch"
+    REMOVED_DIR="$(snaphatch_state_dir)/removed"
+    # Scans that could not be delivered; never pruned
+    FAILED_DIR="$OUT_DIR/failed"
 
-    # Scanner device — from env or auto-detect (matches any ScanSnap model)
-    if [ -n "$SCANNER_DEVICE" ]; then
-        DEVICE="$SCANNER_DEVICE"
-    else
-        DEVICE=$(scanimage -L 2>/dev/null | grep -oP "fujitsu:ScanSnap [^:]+:\d+" | head -1)
+    trap 'on_exit $?' EXIT
+    trap 'exit 143' TERM INT HUP
+
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --profile)
+                profile=${2:-}
+                [ $# -ge 2 ] || { report_error "Error: --profile needs a profile id"; exit 2; }
+                shift
+                ;;
+            --profile=*) profile=${1#*=} ;;
+            --) shift; name=${1:-}; break ;;
+            -*) report_error "Error: unknown option $1"; exit 2 ;;
+            *) name=$1 ;;
+        esac
+        shift
+    done
+
+    if [ -n "$profile" ]; then
+        history_set PROFILE "$profile"
+        # Not in $(...): the settings have to stay
+        if ! load_profile "$profile" > "$HISTORY_DIR/problem"; then
+            problem=$(cat "$HISTORY_DIR/problem"); rm -f "$HISTORY_DIR/problem"
+            report_error "$problem"
+            exit 1
+        fi
+        rm -f "$HISTORY_DIR/problem"
+        history_set PROFILE_NAME "$SNAPHATCH_NAME"
     fi
-    if [ -z "$DEVICE" ]; then
-        echo "Error: No ScanSnap found. Is it connected and powered on?"
+    if ! problem=$(validate_profile); then
+        report_error "$problem"
+        exit 1
+    fi
+    apply_settings || exit 1
+    check_settings || exit 1
+    FILENAME=$(file_name "$name")
+    history_set NAME "$FILENAME" DELIVERY "$DELIVERY"
+
+    # Before the service is paused: pausing it would kill a button scan
+    exec 9> "$(snaphatch_state_dir)/lock"
+    if ! flock -n 9; then
+        report_error "Error: A scan is already running"
         exit 1
     fi
 
-    # Determine mode
-    if [ -n "$PAPERLESS_URL" ] && [ -n "$PAPERLESS_TOKEN" ]; then
-        MODE=paperless-api
-    elif [ -n "$PAPERLESS_CONSUME_DIR" ]; then
-        MODE=paperless-folder
-    else
-        MODE=local
+    # Scanner device — from the settings or auto-detect (matches any ScanSnap)
+    pause_service
+    DEVICE=${SCANNER_DEVICE:-}
+    if [ -z "$DEVICE" ]; then
+        DEVICE=$(scanimage -L 2>/dev/null | grep -oP "fujitsu:ScanSnap [^:]+:\d+" | head -1) || true
+    fi
+    if [ -z "$DEVICE" ]; then
+        report_error "Error: No ScanSnap found. Is it connected and powered on?"
+        exit 1
     fi
 
-    # Bleed margin for edge-to-edge capture (avoids cut-off edges)
-    BLEED_MM=10
-    PAGE_WIDTH_MM=$((210 + BLEED_MM))
-    PAGE_HEIGHT_MM=$((297 + BLEED_MM))
-
-    TIMESTAMP=$(date '+%Y-%m-%d-%H%M%S')
     # Pages are ~33 MB each as TIFF: on disk in the cache, not in /tmp (RAM)
     CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/snaphatch"
     mkdir -p "$CACHE_DIR"
     WORKDIR=$(mktemp -d "$CACHE_DIR/scan.XXXXXX")
-    OUT_DIR="$(documents_dir)/snaphatch"
-    FILENAME="${1:-scan-$TIMESTAMP}"
-    REMOVED_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/snaphatch/removed"
-    # Scans that could not be delivered; never pruned
-    FAILED_DIR="$OUT_DIR/failed"
 
-    trap 'status=$?; rm -rf "$WORKDIR"; notify_finish "$status"; resume_service' EXIT
-    pause_service
+    stage "Feeding pages through the scanner…" "Scanning"
+    scan_pages
+    process_pages
+    build_documents
+    deliver
+}
 
-    echo "Scanning (duplex, color, A4)..."
-    notify_progress "Scanning" "Feeding pages through the scanner…"
+# has_opt NAME - whether the connected scanner has this option; passing one it
+# lacks (e.g. --overscan on an S1500) fails or warns
+has_opt() {
+    [[ " $SCANNER_OPTS " == *" $1 "* ]]
+}
 
-    # Only pass options that the connected device actually supports.
-    # Fail loudly if the probe fails: empty output would silently drop every option.
-    if ! SCANNER_OPTS=$(scanimage -A --device "$DEVICE" 2>&1); then
-        report_error "Error: cannot query scanner options: $SCANNER_OPTS"
+# scan_pages - feed everything into $WORKDIR/page-NNNN.tiff
+scan_pages() {
+    local probe wanted=$RESOLUTION source="ADF Duplex" scan_exit
+    # Fail loudly if the probe fails: empty output would silently drop every option
+    if ! probe=$(scanimage -A --device "$DEVICE" 2>&1); then
+        report_error "Error: cannot query scanner options: $probe"
         exit 1
     fi
+    save_capabilities "$DEVICE" "$probe" || true
+    SCANNER_OPTS=$(printf '%s\n' "$probe" | settable_options | paste -sd ' ')
+    RESOLUTION=$(nearest_resolution "$(printf '%s\n' "$probe" | parse_resolutions || true)" "$wanted")
+    if [ "$RESOLUTION" != "$wanted" ]; then
+        history_set NOTE "Scanned at $RESOLUTION dpi: this scanner doesn't support $wanted dpi"
+        echo "Scanning at $RESOLUTION dpi, the nearest this scanner has to $wanted dpi"
+    fi
+
+    # A4 with a margin, for edge-to-edge capture
+    local width=220 height=307
+    case $CROP in
+        a4) width=210 height=297 ;;
+        letter) width=216 height=279 ;;
+    esac
+    [ "$SIDES" = both ] || source="ADF Front"
 
     # No --swskip: blank pages are removed by is_blank below, which ignores
     # bleed-through and keeps what it removes
-    SCAN_ARGS=(
+    local args=(
         --device "$DEVICE"
         --format=tiff
         --resolution "$RESOLUTION"
         --mode Color
-        --source "ADF Duplex"
-        --page-width "$PAGE_WIDTH_MM"
-        --page-height "$PAGE_HEIGHT_MM"
+        --source "$source"
+        --page-width "$width"
+        --page-height "$height"
     )
-    has_opt swcrop     && SCAN_ARGS+=(--swcrop=yes)
-    has_opt swdespeck  && SCAN_ARGS+=(--swdespeck 2)
-    has_opt overscan   && SCAN_ARGS+=(--overscan On)
-    has_opt prepick    && SCAN_ARGS+=(--prepick On)
-    has_opt buffermode && SCAN_ARGS+=(--buffermode On)
-    SCAN_ARGS+=(
-        --batch="$WORKDIR/page-%04d.tiff"
-        --batch-count=-1
-    )
+    if [ "$STRAIGHTEN" = true ] && has_opt swdeskew; then args+=(--swdeskew=yes); fi
+    case $CROP in auto | card) if has_opt swcrop; then args+=(--swcrop=yes); fi ;; esac
+    if has_opt swdespeck; then args+=(--swdespeck 2); fi
+    if has_opt overscan; then args+=(--overscan On); fi
+    if has_opt prepick; then args+=(--prepick On); fi
+    if has_opt buffermode; then args+=(--buffermode On); fi
+    args+=(--batch="$WORKDIR/page-%04d.tiff" --batch-count=-1)
 
-    # Run scanimage and preserve its exit code through the output filter.
-    # --line-buffered so each page line reaches the journal as it happens.
+    echo "Scanning ($SIDES, $RESOLUTION dpi)..."
+    # Keep scanimage's exit code through the output filter. --line-buffered so
+    # each page line reaches the journal as it happens.
     set +e
-    scanimage "${SCAN_ARGS[@]}" 2>&1 | grep --line-buffered -v "^$"
-    SCAN_EXIT=${PIPESTATUS[0]}
+    scanimage "${args[@]}" 2>&1 | grep --line-buffered -v "^$"
+    scan_exit=${PIPESTATUS[0]}
     set -e
 
-    # Count scanned pages
-    PAGECOUNT=$(ls -1 "$WORKDIR"/page-*.tiff 2>/dev/null | wc -l)
-
+    PAGECOUNT=$(find "$WORKDIR" -name 'page-*.tiff' | wc -l)
+    history_set SIDES "$PAGECOUNT"
     if [ "$PAGECOUNT" -eq 0 ]; then
         # scanimage exits 7 (SANE_STATUS_NO_DOCS) when the feeder is empty
         # from the start; after one or more pages, the end of the feeder is 0
-        if [ "$SCAN_EXIT" -eq 0 ] || [ "$SCAN_EXIT" -eq 7 ]; then
+        if [ "$scan_exit" -eq 0 ] || [ "$scan_exit" -eq 7 ]; then
             report_error "No pages scanned (feeder empty?)"
         else
-            report_error "Error: scanimage exited with status $SCAN_EXIT"
+            report_error "Error: scanimage exited with status $scan_exit"
         fi
         exit 1
     fi
-
     # Pages, but scanimage failed (e.g. a jam on the 4th sheet): don't deliver
     # a partial document as if it were complete
-    if [ "$SCAN_EXIT" -ne 0 ]; then
-        keep_failed "scanimage exited with status $SCAN_EXIT after $PAGECOUNT page(s), nothing delivered"
+    if [ "$scan_exit" -ne 0 ]; then
+        keep_failed "scanimage exited with status $scan_exit after $PAGECOUNT page(s), nothing delivered"
+    fi
+    echo "Scanned $PAGECOUNT page(s)"
+}
+
+# page_number FILE - the scanner's number for a page file
+page_number() {
+    local n=${1##*page-}
+    echo $((10#${n%.tiff}))
+}
+
+# process_pages - remove blank sides, turn the rest upright, reduce color
+process_pages() {
+    local page n sheet
+    if [ "$SKIP_BLANK" = true ]; then
+        stage "$PAGECOUNT page(s) scanned — removing blank pages…"
+        for page in "$WORKDIR"/page-*.tiff; do
+            is_blank "$page" || continue
+            mkdir -p "$REMOVED_DIR"
+            magick "$page" -quality "$JPEG_QUALITY" "$WORKDIR/blank.jpg"
+            store "$WORKDIR/blank.jpg" "$REMOVED_DIR" "$FILENAME-$(basename "$page" .tiff)" >/dev/null
+            rm "$page"
+            BLANK_PAGES=$((BLANK_PAGES + 1))
+        done
+        if [ "$BLANK_PAGES" -gt 0 ]; then
+            echo "Removed $BLANK_PAGES blank page(s), kept in $REMOVED_DIR"
+            PAGECOUNT=$((PAGECOUNT - BLANK_PAGES))
+        fi
+        history_set BLANKS "$BLANK_PAGES"
+        [ -d "$REMOVED_DIR" ] && find "$REMOVED_DIR" -type f -mtime +"$REMOVED_KEEP_DAYS" -delete
+        if [ "$PAGECOUNT" -eq 0 ]; then
+            report_error "Error: all pages were blank, nothing to save"
+            exit 1
+        fi
     fi
 
-    echo "Scanned $PAGECOUNT page(s)"
+    # SHEETS[n]: the pages left of sheet n, front first
+    SHEETS=()
+    for page in "$WORKDIR"/page-*.tiff; do
+        sheet=$(sheet_of "$(page_number "$page")" "$SIDES")
+        SHEETS[sheet]+="${SHEETS[sheet]:+ }$(basename "$page")"
+    done
 
-    # Remove blank pages (back sides); keep them for a while in case of a mistake
-    notify_progress "Processing" "$PAGECOUNT page(s) scanned — removing blank pages…"
-    BLANK_PAGES=0
-    for tiff in "$WORKDIR"/page-*.tiff; do
-        if is_blank "$tiff"; then
-            mkdir -p "$REMOVED_DIR"
-            magick "$tiff" -quality "$JPEG_QUALITY" \
-                "$REMOVED_DIR/$FILENAME-$(basename "$tiff" .tiff).jpg"
-            rm "$tiff"
-            BLANK_PAGES=$((BLANK_PAGES + 1))
+    stage "$PAGECOUNT page(s) — turning them upright…"
+    in_parallel turn_sheet "${!SHEETS[@]}"
+
+    stage "$PAGECOUNT page(s) — checking color…"
+    reduce_color() { apply_color "$1" "$COLOR"; }
+    in_parallel reduce_color "$WORKDIR"/page-*.tiff
+}
+
+# in_parallel COMMAND ARG... - run it once per argument, a few at a time
+in_parallel() {
+    local command=$1 arg jobs; shift
+    jobs=$(nproc)
+    [ "$jobs" -le 4 ] || jobs=4
+    for arg in "$@"; do
+        while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n || true; done
+        "$command" "$arg" &
+    done
+    wait
+}
+
+# side_file SHEET SIDE - path of a sheet's front (0) or back (1); it may not exist
+side_file() {
+    local n=$1
+    [ "$SIDES" = front ] || n=$((2 * $1 - 1 + $2))
+    printf '%s/page-%04d.tiff' "$WORKDIR" "$n"
+}
+
+turn_sheet() {
+    local front back front_angle="" back_angle=""
+    front=$(side_file "$1" 0)
+    back=/nonexistent
+    [ "$SIDES" = front ] || back=$(side_file "$1" 1)
+    if [ "$ROTATE" = auto ]; then
+        [ ! -e "$front" ] || front_angle=$(detect_angle "$front")
+        [ ! -e "$back" ] || back_angle=$(detect_angle "$back")
+    else
+        front_angle=$ROTATE
+    fi
+    read -r front_angle back_angle <<< "$(resolve_angles "$front_angle" "$back_angle")"
+    [ ! -e "$front" ] || turn_page "$front" "$front_angle"
+    [ ! -e "$back" ] || turn_page "$back" "$back_angle"
+}
+
+# build_documents - make the output files, DOCUMENTS, and their NAMES without
+# extension. The files themselves have neutral names: ImageMagick gives %, : and
+# [ in a file name a meaning of their own.
+build_documents() {
+    local groups=() group page sheet n=0 width stem name pages
+    case $SPLIT in
+        batch) groups=("${SHEETS[*]}") ;;
+        sheet) for sheet in "${!SHEETS[@]}"; do groups+=("${SHEETS[sheet]}"); done ;;
+        side) for page in "$WORKDIR"/page-*.tiff; do groups+=("$(basename "$page")"); done ;;
+    esac
+    if [ "$OCR" = true ] || [ "$FORMAT" = text ]; then
+        echo "Running OCR..."
+        stage "Running OCR (this can take a while)…"
+    else
+        echo "Creating ${FORMAT^^}..."
+        stage "Creating ${FORMAT^^}…"
+    fi
+    mkdir -p "$WORKDIR/out"
+    width=${#groups[@]}; width=${#width}
+    [ "$width" -ge 2 ] || width=2
+    DOCUMENTS=() NAMES=()
+    for group in "${groups[@]}"; do
+        n=$((n + 1))
+        stem="$WORKDIR/out/$n"
+        name=$FILENAME
+        [ "${#groups[@]}" -eq 1 ] || name+=$(printf -- '-%0*d' "$width" "$n")
+        pages=()
+        for page in $group; do pages+=("$WORKDIR/$page"); done
+        if ! make_document "$stem" "${pages[@]}"; then
+            if [ "$OCR" = true ] || [ "$FORMAT" = text ]; then keep_failed "OCR failed"; fi
+            keep_failed "could not create the ${FORMAT^^}"
+        fi
+        for page in "$stem.$FORMAT" "$stem.txt"; do
+            [ -e "$page" ] || continue
+            DOCUMENTS+=("$page")
+            NAMES+=("$name")
+        done
+    done
+}
+
+# deliver - upload or save DOCUMENTS
+deliver() {
+    local i file name path target size failed=()
+    case $DELIVERY in
+        paperless-api)
+            echo "Uploading to Paperless..."
+            stage "Uploading to Paperless…"
+            ;;
+        # Not created when missing: it may be on a server that isn't mounted
+        paperless-folder) target=$PAPERLESS_CONSUME_DIR ;;
+        folder)
+            target=${SNAPHATCH_OUTPUT_DIR:-$OUT_DIR}
+            mkdir -p "$target" 2>/dev/null || true
+            ;;
+    esac
+    [ -z "${target:-}" ] || stage "Saving to $target…"
+    for i in "${!DOCUMENTS[@]}"; do
+        file=${DOCUMENTS[i]}
+        size=$(du -h "$file" | cut -f1)
+        if [ "$DELIVERY" = paperless-api ]; then
+            name="${NAMES[i]}.${file##*.}"
+            if upload "$file" "$name"; then
+                echo "Done: $name ($PAGECOUNT pages, $size) uploaded to Paperless"
+            else
+                failed+=("$i")
+            fi
+        elif path=$(store "$file" "$target" "${NAMES[i]}"); then
+            # Paperless takes files out of its folder, so they can't be shown
+            [ "$DELIVERY" != folder ] || history_add_file "$path"
+            echo "Done: $path ($PAGECOUNT pages, $size)"
+        else
+            failed+=("$i")
         fi
     done
-    if [ "$BLANK_PAGES" -gt 0 ]; then
-        echo "Removed $BLANK_PAGES blank page(s), kept in $REMOVED_DIR"
-        PAGECOUNT=$((PAGECOUNT - BLANK_PAGES))
+    [ "${#failed[@]}" -gt 0 ] || return 0
+    if [ "$DELIVERY" = paperless-api ]; then
+        keep_failed "upload to Paperless failed ($UPLOAD_ERROR)" "${failed[@]}"
     fi
-    [ -d "$REMOVED_DIR" ] && find "$REMOVED_DIR" -type f -mtime +"$REMOVED_KEEP_DAYS" -delete
-
-    if [ "$PAGECOUNT" -eq 0 ]; then
-        report_error "Error: all pages were blank, nothing to save"
-        exit 1
-    fi
-
-    # Auto-detect color vs grayscale for each page (reduces file size)
-    # Can be disabled with COLOR_DETECT=false
-    if [ "${COLOR_DETECT:-true}" = "true" ]; then
-        echo "Detecting color..."
-        notify_progress "Processing" "$PAGECOUNT page(s) — analysing colour…"
-        COLOR_PAGES=0
-        GRAY_PAGES=0
-        for tiff in "$WORKDIR"/page-*.tiff; do
-            if is_color "$tiff"; then
-                COLOR_PAGES=$((COLOR_PAGES + 1))
-            else
-                magick "$tiff" -colorspace Gray "$tiff"
-                GRAY_PAGES=$((GRAY_PAGES + 1))
-            fi
-        done
-
-        if [ "$GRAY_PAGES" -gt 0 ] && [ "$COLOR_PAGES" -gt 0 ]; then
-            echo "Mixed: $COLOR_PAGES color, $GRAY_PAGES grayscale"
-        elif [ "$GRAY_PAGES" -gt 0 ]; then
-            echo "Converted to grayscale"
-        else
-            echo "Color detected"
-        fi
-    else
-        echo "Color detection disabled, converting to grayscale..."
-        notify_progress "Processing" "$PAGECOUNT page(s) — converting to grayscale…"
-        for tiff in "$WORKDIR"/page-*.tiff; do
-            magick "$tiff" -colorspace Gray "$tiff"
-        done
-    fi
-
-    if [ "$MODE" = "paperless-api" ]; then
-        echo "Creating PDF..."
-        notify_progress "Processing" "Creating PDF…"
-        make_pdf "$WORKDIR/$FILENAME.pdf" "$WORKDIR"/page-*.tiff
-
-        echo "Uploading to Paperless..."
-        notify_progress "Processing" "Uploading to Paperless…"
-        CURL_EXIT=0
-        RESPONSE=$(paperless_curl -w "\n%{http_code}" \
-            -F "document=@$WORKDIR/$FILENAME.pdf" \
-            "$PAPERLESS_URL/api/documents/post_document/") || CURL_EXIT=$?
-
-        HTTP_CODE=$(echo "$RESPONSE" | tail -1)
-        if [ "$HTTP_CODE" = "200" ]; then
-            FILESIZE=$(ls -lh "$WORKDIR/$FILENAME.pdf" | awk '{print $5}')
-            echo "Done: $FILENAME.pdf ($PAGECOUNT pages, $FILESIZE) uploaded to Paperless"
-        else
-            # HTTP 000: no response (unreachable, TLS error, timeout); curl's
-            # exit code says which
-            [ "$HTTP_CODE" = "000" ] && HTTP_CODE="000, curl exit $CURL_EXIT"
-            echo "Upload failed (HTTP $HTTP_CODE)"
-            BODY=$(echo "$RESPONSE" | sed '$d')
-            [ -n "$BODY" ] && echo "$BODY"
-            keep_failed "upload to Paperless failed (HTTP $HTTP_CODE)" "$WORKDIR/$FILENAME.pdf"
-        fi
-
-    elif [ "$MODE" = "paperless-folder" ]; then
-        OUTFILE="$PAPERLESS_CONSUME_DIR/$FILENAME.pdf"
-
-        echo "Creating PDF..."
-        notify_progress "Processing" "Writing PDF to consume folder…"
-        if ! make_pdf "$OUTFILE" "$WORKDIR"/page-*.tiff; then
-            rm -f "$OUTFILE"
-            keep_failed "could not write to the consume folder $PAPERLESS_CONSUME_DIR"
-        fi
-
-        FILESIZE=$(ls -lh "$OUTFILE" | awk '{print $5}')
-        echo "Done: $OUTFILE ($PAGECOUNT pages, $FILESIZE)"
-
-    else
-        OUTDIR="$OUT_DIR"
-        OUTFILE="$OUTDIR/$FILENAME.pdf"
-        mkdir -p "$OUTDIR"
-
-        # Lossless JBIG2 only: lossy JBIG2 can swap look-alike digits
-        echo "Running OCR..."
-        notify_progress "Processing" "Running OCR (this can take a while)…"
-        if ! { magick "$WORKDIR"/page-*.tiff "$WORKDIR/combined.tiff" &&
-            ocrmypdf "$WORKDIR/combined.tiff" "$OUTFILE" \
-                -l nld+eng \
-                --rotate-pages \
-                --rotate-pages-threshold 2 \
-                --deskew \
-                --clean \
-                -O 3 \
-                --jpeg-quality 60; }; then
-            rm -f "$OUTFILE"
-            keep_failed "OCR failed"
-        fi
-
-        FILESIZE=$(ls -lh "$OUTFILE" | awk '{print $5}')
-        echo "Done: $OUTFILE ($PAGECOUNT pages, $FILESIZE)"
-    fi
+    keep_failed "could not write to $target" "${failed[@]}"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-    main "$@"
+    # This shell only keeps the log. A signal must not end it before main has
+    # saved the pages, and tee must outlive main's last words.
+    trap : TERM INT HUP
+    mkdir -p "$(snaphatch_state_dir)"
+    history_start
+    main "$@" 2>&1 | (trap '' TERM INT HUP; exec tee -a "$HISTORY_DIR/log")
+    exit "${PIPESTATUS[0]}"
 fi

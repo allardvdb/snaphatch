@@ -23,6 +23,8 @@ snaphatch does exactly that and nothing more: it scans, cleans up (blank pages o
 - **Compact PDFs** - JPEG-compressed pages (~1.5 MB per page instead of ~33 MB uncompressed)
 - **Three output modes** - upload to [Paperless-ngx](https://docs.paperless-ngx.com/) via API, write to a Paperless consume folder, or save locally with OCR
 - **Clickable notifications** - open the result directly from the notification
+- **Profiles** - PDF, JPG, PNG, TIFF or text; one file for everything, per sheet or per side; your own folder, quality and OCR, and another profile for a double or triple press
+- **History** - every scan and failed attempt, with its log and where the files went
 - **Runs only while the scanner is connected** - udev starts the button service when you plug the scanner in, systemd stops it when you unplug it
 
 ### Paperless-ngx API mode (recommended)
@@ -39,7 +41,7 @@ Without Paperless configured, scans are processed locally with ocrmypdf (Dutch +
 - **just** - task runner
 - **sane-backends** (`scanimage`) - scanner driver
 - **ImageMagick** (`magick`) - image processing and PDF creation
-- **libnotify** (`notify-send`), **xdg-utils** (`xdg-open`), **xdg-terminal-exec** - desktop notifications
+- **libnotify** (`notify-send`), **xdg-utils** (`xdg-open`) - desktop notifications
 
 Optional:
 - **usbutils** (`usbreset`) - wakes up a scanner that got stuck
@@ -92,12 +94,17 @@ The old install keeps working until the new one is in place, so an interrupted i
 1. Put documents in the feeder
 2. Press the blue Scan button on the scanner
 3. Wait for desktop notification "Scan Complete"
-4. Click the notification to open the result
+4. Click **Open** or **Show in folder** on the notification
+
+Press the button twice or three times quickly to scan with another profile, see [Profiles](#profiles). The scanner doesn't report how long the button is held, so a long press counts as one press.
 
 ### Manual scanning
 ```bash
 snaphatch scan                  # Auto-named: scan-YYYY-MM-DD-HHMMSS.pdf
 snaphatch scan my-document      # Custom name: my-document.pdf
+snaphatch scan --profile photos # With the settings of a profile
+snaphatch profiles              # List the profiles
+snaphatch capabilities          # What the scanner supports, e.g. its resolutions
 ```
 
 While the button service is running, it keeps the scanner busy, so a manual scan pauses the service and starts it again when it's done.
@@ -113,7 +120,7 @@ From the repository: `just uninstall` removes snaphatch (it asks before removing
 
 ## Configuration
 
-Settings are stored in `~/.config/snaphatch/snaphatch.conf` (managed by `just install`, readable by you only, as it holds the Paperless token). `snaphatch scan` reads it every time, so a change applies to the next manual scan at once; the button service reads it when it starts, so run `snaphatch restart` after a change. No logging out is needed. Settings you add by hand, such as `BLANK_THRESHOLD`, are kept when you re-run the installer. A value set in the environment, such as `PAPERLESS_URL=… snaphatch scan`, wins over the file.
+Settings are stored in `~/.config/snaphatch/snaphatch.conf` (managed by `just install`, readable by you only, as it holds the Paperless token). `snaphatch scan` reads it every time, as does the button service on every press, so changes apply to the next scan. Only a changed `SCANNER_DEVICE` needs `snaphatch restart`. Settings you add by hand, such as `BLANK_THRESHOLD`, are kept when you re-run the installer. A value set in the environment, such as `PAPERLESS_URL=… snaphatch scan`, wins over the file.
 
 | Variable | Description |
 |---|---|
@@ -125,12 +132,49 @@ Settings are stored in `~/.config/snaphatch/snaphatch.conf` (managed by `just in
 | `PAPERLESS_CONSUME_DIR` | Path to Paperless consume folder (folder mode) |
 | `BLANK_THRESHOLD` | Ink coverage (% of the page) below which a page counts as blank (default `0.02`) |
 | `JPEG_QUALITY` | JPEG quality of the PDF pages (default `85`) |
+| `OCR_LANGS` | Tesseract languages, joined by `+` (default `nld+eng`) |
+| `NOTIFICATIONS` | `all` (default), `errors` or `none` |
+| `BUTTON_SINGLE`, `BUTTON_DOUBLE`, `BUTTON_TRIPLE` | Id of the profile for one, two or three presses. `:nothing` does nothing. An unused one acts as a single press; without any, the button scans without a profile. With a double or triple set, a single press waits half a second for more |
+
+### Profiles
+A profile is a file `~/.config/snaphatch/profiles/<id>.conf` (`<id>`: lowercase letters, digits and `-`) that says what to make of a scan and where it goes. Every line is optional.
+
+| Key | Values | Default |
+|---|---|---|
+| `NAME` | Name to show | the id |
+| `FORMAT` | `pdf`, `jpg`, `png`, `tiff`, `text` | `pdf` |
+| `SPLIT` | One document per `batch`, `sheet` or `side` (PDF, TIFF, text) | `batch` |
+| `IMAGE_SPLIT` | One image per `side` or `sheet`, front above back (JPG, PNG) | `side` |
+| `DELIVERY` | `folder`, `paperless-api`, `paperless-folder` | by the settings above |
+| `OUTPUT_DIR` | Full path of the folder | `~/Documents/snaphatch` |
+| `FILENAME` | May contain `{date}`, `{time}` and `{profile}` | `scan-{date}-{time}` |
+| `SIDES` | `both`, `front` | `both` |
+| `RESOLUTION` | dpi; the nearest the scanner supports is used | `300` |
+| `JPEG_QUALITY` | 1-100 | 85, or 60 for PDFs with OCR |
+| `COLOR` | `auto` (per page), `color`, `gray`, `bw` | `auto`, or `gray` with `COLOR_DETECT=false` |
+| `OCR` | `true`, `false`; with images, saves a `.txt` beside them (not for Paperless, which recognizes the text itself) | `true` for PDFs saved to a folder |
+| `OCR_LANGS` | As above | as above |
+| `SKIP_BLANK` | Remove blank sides | `true` |
+| `STRAIGHTEN` | Straighten skewed pages | `true` |
+| `CROP` | `auto` or `card` (cut out the sheet, card or photo), `a4`, `letter`, `none` | `auto` |
+| `ROTATE` | `auto` (by the text), `0`, `90`, `180`, `270` clockwise | `auto` |
+
+Existing files are never overwritten: a used name gets `-2`, `-3` and so on. Put `SNAPHATCH_` before a key to override it once: `SNAPHATCH_FORMAT=png snaphatch scan --profile photos`.
+
+### Straightening and cropping
+snaphatch finds the edges of each sheet, card or photo itself, turns it straight and cuts it out. That is more precise than the scanner driver, which can trim too far, or leave background beside a crooked sheet. It prefers leaving a thin line of shadow along one side to cutting into the sheet. When the edges of a page aren't clear, the page stays whole. It takes about a second per side.
+
+### Turning pages upright
+Tesseract says which way up the text is. When it is only sure about one side of a sheet, the other side is turned with it. A page without recognizable text is left as it is.
+
+### History
+Every scan and failed attempt gets a folder in `~/.local/state/snaphatch/history/` with its log and a `record` of what happened and where the files are. Nothing is removed automatically.
 
 ### Scanner options (in `snaphatch-scan`, only those the connected scanner supports)
 
 | Option | Value | Purpose |
 |--------|-------|---------|
-| `--swcrop` | yes | Auto-crop borders |
+| `--swdeskew` | yes | Straighten (`STRAIGHTEN`) with `CROP=a4`, `letter` or `none` |
 | `--swdespeck` | 2 | Remove small artifacts |
 | `--overscan` | On | Better feed handling |
 | `--prepick` | On | Pre-pick next page (faster) |
@@ -140,8 +184,7 @@ Settings are stored in `~/.config/snaphatch/snaphatch.conf` (managed by `just in
 
 | Option | Value | Purpose |
 |--------|-------|---------|
-| `-l` | nld+eng | Languages (Dutch + English) |
-| `--rotate-pages-threshold` | 2 | Aggressive rotation fix |
+| `-l` | `OCR_LANGS` | Languages |
 | `-O` | 3 | Maximum optimization |
 | `--jpeg-quality` | 60 | Good compression |
 
@@ -150,10 +193,10 @@ Lossy JBIG2 is deliberately not used: it can swap look-alike characters, such as
 ### Blank page detection
 The scanner's own blank-page skip (`--swskip`) counts all darkish pixels, so text showing through from the other side makes a blank back look like a page. Instead, snaphatch turns each page into hard black and white at 50% gray, which drops the light gray bleed-through, and removes pages with less than `BLANK_THRESHOLD` (0.02%) ink. A 3% border is ignored to skip edge shadows. A page of text has a few percent ink; a signature alone is around 0.07%.
 
-Removed pages are kept as JPEG in `~/.local/state/snaphatch/removed/` for 30 days. The "Scan Complete" notification says how many were removed, and its "Show" button opens that folder.
+Removed pages are kept as JPEG in `~/.local/state/snaphatch/removed/` for 30 days. The "Scan Complete" notification says how many were removed, and its "Show blank pages" button opens that folder.
 
 ### Scans that can't be delivered
-A scan is never thrown away. If the upload to Paperless fails or times out, the consume folder can't be written, OCR fails, or the scanner stops with an error partway through (such as a paper jam), the scan is saved as a PDF in `~/Documents/snaphatch/failed/`. The "Scan Failed" notification says why and where, and has an "Open folder" button. A partial scan after a jam is not delivered, so you can rescan the whole document. These files are not deleted automatically.
+A scan is never thrown away. If the upload to Paperless fails or times out, the consume folder can't be written, OCR fails, or the scanner stops with an error partway through (such as a paper jam), the scan is saved as a PDF in `~/Documents/snaphatch/failed/`. The "Scan Failed" notification says why and where, and has "Show in folder" and "View log" buttons. If the scan is interrupted, for example by unplugging the scanner, the pages scanned so far are saved there too. A partial scan after a jam is not delivered, so you can rescan the whole document. If even that folder can't be written, the pages stay in `~/.cache/snaphatch/` and the notification says where. These files are not deleted automatically.
 
 ### A scanner that stops answering
 A ScanSnap can get stuck: it is connected, but accepts no commands, so its button does nothing. An S1500 does this when it goes to sleep, about 15 minutes after it was last used. The button service then resets its USB connection (with `usbreset` from **usbutils**), which usually wakes it up. If that doesn't help, a notification asks you to turn the scanner off and on. A scanner that another program is using is left alone.
@@ -179,7 +222,7 @@ A page counts as color when more than 0.5% of its pixels have over 15% chroma; o
 
 1. **Button poll service** checks scanner button every 100ms
 2. **scanimage** captures duplex color TIFF pages
-3. **ImageMagick** removes blank pages, detects color vs grayscale, creates a JPEG-compressed PDF
+3. **ImageMagick** removes blank pages, turns pages upright, detects color vs grayscale, and creates the files the profile asks for
 4. Delivery: **Paperless API** upload, **Paperless folder** write, or local **ocrmypdf**
 5. **Clickable notification** confirms completion
 

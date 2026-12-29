@@ -48,6 +48,7 @@ EOF
 cat > "$WORK/bin/curl" <<EOF
 #!/bin/bash
 printf '%s\n' "\$@" > "$WORK/\$RUN-curl-args"
+[[ " \$* " == *" @- "* ]] && cat > "$WORK/\$RUN-curl-headers"
 printf '"task-id"\n%s' "\${FAKE_HTTP:-200}"
 EOF
 # Fake notify-send: logs each call as one |-separated line, answers
@@ -94,7 +95,7 @@ run_scan() {
     local run=$1; shift
     local token=(PAPERLESS_TOKEN=secret)
     [ "${NO_TOKEN:-}" = 1 ] && token=()
-    env -u NOTIFY_ID -u SCANNER_DEVICE -u COLOR_DETECT -u PAPERLESS_URL -u PAPERLESS_TOKEN \
+    env -u SNAPHATCH_SOURCE -u SCANNER_DEVICE -u COLOR_DETECT -u PAPERLESS_URL -u PAPERLESS_TOKEN \
         -u PAPERLESS_CA -u PAPERLESS_CONSUME_DIR -u BLANK_THRESHOLD -u JPEG_QUALITY \
         RUN="$run" HOME="$WORK/home" PATH="$WORK/bin:$PATH" \
         SNAPHATCH_CONFIG="$WORK/$run.conf" XDG_CONFIG_HOME="$WORK/xdg-config" \
@@ -117,8 +118,8 @@ is_pdf() { [ "$(head -c 5 "$1" 2>/dev/null)" = "%PDF-" ]; }
 # Standalone, as from a terminal: scan owns the notification
 run_scan solo
 STATUS=$?
-# Started by snaphatch-poll, which passes the ID of its popup
-run_scan poll NOTIFY_ID=42
+# Started by snaphatch-poll
+run_scan poll SNAPHATCH_SOURCE=button
 POLL_STATUS=$?
 # Standalone with a failed upload
 run_scan fail FAKE_HTTP=500
@@ -142,7 +143,7 @@ NOOCR_STATUS=$?
 run_scan paused FAKE_SERVICE_ACTIVE=0
 PAUSED_STATUS=$?
 # Run by the button service while it is running: must not stop itself
-run_scan pollactive NOTIFY_ID=42 FAKE_SERVICE_ACTIVE=0
+run_scan pollactive SNAPHATCH_SOURCE=button FAKE_SERVICE_ACTIVE=0
 # The config file: a value only in the file
 printf '%s\n' 'PAPERLESS_CA="/etc/my ca.pem"' > "$WORK/cfgca.conf"
 run_scan cfgca
@@ -176,7 +177,7 @@ check() {
 
 echo "Paperless API upload:"
 check "scan exits 0"                 [ "$STATUS" -eq 0 ]
-check "uploads the PDF"              grep -q '^document=@.*\.pdf$' "$WORK/solo-curl-args"
+check "uploads the PDF"              grep -q '^document=@".*\.pdf";filename="solo.pdf"$' "$WORK/solo-curl-args"
 # Paperless reads the document date from the document itself
 check "sends no created date"        bash -c "! grep -q '^created=' '$WORK/solo-curl-args'"
 check "has a connect timeout"        grep -qx -- '--connect-timeout' "$WORK/solo-curl-args"
@@ -197,9 +198,7 @@ check "standalone: final one expires"      bash -c "! tail -1 '$WORK/solo-notify
 # GNOME never banners low urgency and keeps it for the replacing notification
 check "never low urgency"                  bash -c "! cat '$WORK'/*-notify | grep -q -- '-u|low'"
 check "from poll: exits 0"                 [ "$POLL_STATUS" -eq 0 ]
-check "from poll: only updates its popup"  bash -c "! grep -v '^-r|42|' '$WORK/poll-notify'"
-# snaphatch-poll sends the final notification itself
-check "from poll: no final notification"   bash -c "! grep -q 'Scan Complete' '$WORK/poll-notify'"
+check "from poll: ends with Scan Complete" bash -c "tail -1 '$WORK/poll-notify' | grep -q '^-r|7|.*|Scan Complete|'"
 check "failed upload: exits 1"             [ "$FAIL_STATUS" -eq 1 ]
 check "failed upload: says so"             grep -q '^Upload failed (HTTP 500)$' "$WORK/fail-out"
 check "failed upload: keeps the PDF"       is_pdf "$FAILED_DIR/fail.pdf"
@@ -207,7 +206,7 @@ check "failed upload: says where"          grep -qx "Error: upload to Paperless 
 wait_for "$WORK/fail-notify" "Scan Failed"
 check "failed upload: ends with Scan Failed" bash -c "tail -1 '$WORK/fail-notify' | grep -q '^-r|7|-u|critical|.*|Scan Failed|'"
 check "failed upload: shows the error"     bash -c "tail -1 '$WORK/fail-notify' | grep -qF '|Scan Failed|Error: upload to Paperless failed (HTTP 500); scan kept as $FAILED_DIR/fail.pdf'"
-check "failed upload: offers Open folder"  bash -c "tail -1 '$WORK/fail-notify' | grep -qF -- '--action=folder=Open folder'"
+check "failed upload: offers its folder"   bash -c "tail -1 '$WORK/fail-notify' | grep -qF -- '--action=folder=Show in folder'"
 
 echo "No pages:"
 check "empty feeder: exits 1"           [ "$EMPTY_STATUS" -eq 1 ]
@@ -233,7 +232,7 @@ echo "Config file:"
 check "config: value from file reaches curl"  bash -c "grep -qx -- '--cacert' '$WORK/cfgca-curl-args' && grep -qx '/etc/my ca.pem' '$WORK/cfgca-curl-args'"
 check "config: environment wins"              [ "$(tail -1 "$WORK/cfgenv-curl-args")" = "https://from-env.example/api/documents/post_document/" ]
 check "config: page settings from file"      grep -qx 'Error: all pages were blank, nothing to save' "$WORK/cfgblank-out"
-check "config: keeps spaces and = in values"  bash -c "grep -qx 'Authorization: Token abc=def==' '$WORK/cfgeq-curl-args' && grep -qx '/etc/a b.pem' '$WORK/cfgeq-curl-args'"
+check "config: keeps spaces and = in values"  bash -c "grep -qx 'Authorization: Token abc=def==' '$WORK/cfgeq-curl-headers' && grep -qx '/etc/a b.pem' '$WORK/cfgeq-curl-args'"
 
 echo "Paths:"
 check "paths: removed pages in state"        bash -c "ls '$WORK/state/snaphatch/removed/'blank-*.jpg >/dev/null"
