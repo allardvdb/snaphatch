@@ -8,10 +8,20 @@ OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 if [ $# -eq 0 ]; then
     set -- $(printf '%s\n' test-*.sh | sed 's/^test-//; s/\.sh$//')
+    # The app is optional, and so is what its tests need
+    if python3 -c 'import pytest, PySide6' 2>/dev/null; then
+        set -- "$@" app
+    else
+        echo "== app: skipped (needs pytest and PySide6)"
+    fi
 fi
 pids=()
 for name in "$@"; do
-    bash "test-$name.sh" > "$OUT/$name" 2>&1 &
+    if [ "$name" = app ]; then
+        (cd ../app && exec python3 -m pytest -q -p no:cacheprovider tests) > "$OUT/$name" 2>&1 &
+    else
+        bash "test-$name.sh" > "$OUT/$name" 2>&1 &
+    fi
     pids+=($!)
 done
 status=0

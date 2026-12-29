@@ -2,7 +2,7 @@
 #
 # Sourced by snaphatch-scan. Each attempt gets a folder in
 # ~/.local/state/snaphatch/history/ with its log and a "record" of KEY=value
-# lines: START END (epoch seconds) SOURCE (button, command) PROFILE
+# lines: START END (epoch seconds) SOURCE (button, app, command) PROFILE
 # PROFILE_NAME NAME STATUS (running, done, failed) STAGE SIDES BLANKS DELIVERY
 # ERROR NOTE PID, and a FILE line per resulting file. A record that says
 # running while its PID is gone was interrupted.

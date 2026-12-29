@@ -23,8 +23,9 @@ snaphatch does exactly that and nothing more: it scans, cleans up (blank pages o
 - **Compact PDFs** - JPEG-compressed pages (~1.5 MB per page instead of ~33 MB uncompressed)
 - **Three output modes** - upload to [Paperless-ngx](https://docs.paperless-ngx.com/) via API, write to a Paperless consume folder, or save locally with OCR
 - **Clickable notifications** - open the result directly from the notification
-- **Profiles** - PDF, JPG, PNG, TIFF or text; one file for everything, per sheet or per side; your own folder, quality and OCR, and another profile for a double or triple press
+- **Profiles** - PDF, JPG, PNG, TIFF or text; one file for everything, per sheet or per side; your own folder, quality and OCR, and another profile for a double or triple press, which can also open the app or do nothing
 - **History** - every scan and failed attempt, with its log and where the files went
+- **Tray icon and window** (optional) - scan, switch profiles, change settings and find earlier scans on any desktop
 - **Runs only while the scanner is connected** - udev starts the button service when you plug the scanner in, systemd stops it when you unplug it
 
 ### Paperless-ngx API mode (recommended)
@@ -53,8 +54,12 @@ Local mode only:
 Paperless API mode only:
 - **curl** - API upload
 
+The tray icon and window only:
+- **Python 3.11+** with **PySide6**
+
 Tests only:
 - **pdfimages** (poppler-utils)
+- **pytest** and PySide6 for the app's tests (skipped without them)
 
 Run `just check` to see which dependencies are installed, and `just test` to run the tests.
 
@@ -77,6 +82,13 @@ It installs:
 | Your settings | `~/.config/snaphatch/snaphatch.conf` |
 
 `~/.local/bin` must be on your `PATH`; the installer warns if it isn't.
+
+### The tray icon and window
+```bash
+just install-app
+```
+
+Then start **snaphatch** from the application menu; Settings has an option to start it at login. On GNOME the tray icon needs the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/); without it, the app is an ordinary window.
 
 ### Moving from ix500-linux
 snaphatch was called ix500-linux before. Running `just install` on an ix500-linux install moves it over automatically:
@@ -109,6 +121,16 @@ snaphatch capabilities          # What the scanner supports, e.g. its resolution
 
 While the button service is running, it keeps the scanner busy, so a manual scan pauses the service and starts it again when it's done.
 
+### The app
+Click the tray icon to open the window. Right-click it to scan, choose the profile of the button, change that profile's file type, splitting, color or OCR, or open the last scan.
+
+- **Scan**: scan with any profile, optionally with a name
+- **History**: all scans and failed attempts; open a file, show it in its folder, scan again, or read the log. Removing one from the history keeps its files
+- **Profiles**: add, change, duplicate and delete them. On the first start there are three to begin with
+- **Settings**: the profile for one, two and three presses, Paperless, blank pages, notifications and starting at login
+
+The app only edits the files described below and runs `snaphatch scan`. The scanner button works without it.
+
 ### Service management
 ```bash
 snaphatch status    # Show service status
@@ -134,7 +156,7 @@ Settings are stored in `~/.config/snaphatch/snaphatch.conf` (managed by `just in
 | `JPEG_QUALITY` | JPEG quality of the PDF pages (default `85`) |
 | `OCR_LANGS` | Tesseract languages, joined by `+` (default `nld+eng`) |
 | `NOTIFICATIONS` | `all` (default), `errors` or `none` |
-| `BUTTON_SINGLE`, `BUTTON_DOUBLE`, `BUTTON_TRIPLE` | Id of the profile for one, two or three presses. `:nothing` does nothing. An unused one acts as a single press; without any, the button scans without a profile. With a double or triple set, a single press waits half a second for more |
+| `BUTTON_SINGLE`, `BUTTON_DOUBLE`, `BUTTON_TRIPLE` | Id of the profile for one, two or three presses. `:app` opens the snaphatch app instead and `:nothing` does nothing. An unused one acts as a single press; without any, the button scans without a profile. With a double or triple set, a single press waits half a second for more |
 
 ### Profiles
 A profile is a file `~/.config/snaphatch/profiles/<id>.conf` (`<id>`: lowercase letters, digits and `-`) that says what to make of a scan and where it goes. Every line is optional.

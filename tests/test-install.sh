@@ -291,6 +291,21 @@ printf 'n\n' | env RUN=uninstall HOME="$WORK/uninstall" PATH="$WORK/bin:$PATH" $
 check "caller's XDG dirs untouched"          [ ! -e "$WORK/caller" ]
 check "uninstall: keeps config when declined" bash -c "[ -f '$(conf uninstall)' ] && [ ! -e '$WORK/uninstall/.local/lib/snaphatch' ] && [ ! -L '$WORK/uninstall/.local/bin/snaphatch' ]"
 
+if python3 -c 'import PySide6' 2>/dev/null; then
+    echo "The app:"
+    RUN_NAME=uninstall
+    H="$WORK/uninstall"
+    run_just() {
+        printf 'n\n' | env RUN=uninstall HOME="$H" PATH="$WORK/bin:$PATH" $(xdg_env uninstall) XDG_DATA_HOME="$H/share" \
+            SNAPHATCH_UDEV_DIR="$H/udev" just --justfile "$ROOT/justfile" "$1" > "$H-out" 2>&1
+    }
+    run_just install-app
+    check "app: starts from its link"         env HOME="$H" "$H/.local/bin/snaphatch-app" --help > /dev/null
+    check "app: menu entry and icon"          bash -c "[ -f '$H/share/applications/snaphatch-app.desktop' ] && [ -s '$H/share/icons/hicolor/48x48/apps/snaphatch-app.png' ]"
+    run_just uninstall
+    check "app: uninstall removes it all"     [ -z "$(find "$H" -name '*snaphatch-app*')" ]
+fi
+
 echo
 echo "$PASS passed, $FAIL failed"
 for run in $(echo "$FAILED_RUNS" | tr ' ' '\n' | sort -u); do

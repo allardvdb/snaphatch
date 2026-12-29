@@ -4,7 +4,8 @@
 # Works with any ScanSnap model supported by the SANE fujitsu backend.
 #
 # One, two or three presses scan with the profile in BUTTON_SINGLE,
-# BUTTON_DOUBLE or BUTTON_TRIPLE, or do nothing (:nothing). The scanner reports each press once and not
+# BUTTON_DOUBLE or BUTTON_TRIPLE, or open the app (:app) or do nothing
+# (:nothing). The scanner reports each press once and not
 # how long it was held, so there is no long press.
 
 POLL_INTERVAL=0.1
@@ -55,8 +56,8 @@ count_presses() {
     echo "$count"
 }
 
-# gesture_profile PRESSES - the profile id for it, or :nothing (ids have no
-# colon). An unused double or triple
+# gesture_profile PRESSES - the profile id for it, or :app or :nothing (ids have
+# no colon). An unused double or triple
 # press, or one whose profile is gone, counts as a single press; nothing is
 # printed when that has none either (snaphatch-scan's defaults).
 gesture_profile() {
@@ -64,13 +65,28 @@ gesture_profile() {
     for key in "${keys[$(($1 - 1))]}" BUTTON_SINGLE; do
         id=$(setting "$key")
         [ -n "$id" ] || continue
-        [ "$id" != :nothing ] || { echo "$id"; return; }
+        case $id in :app | :nothing) echo "$id"; return ;; esac
         if valid_profile_id "$id" && [ -r "$(profiles_dir)/$id.conf" ]; then
             echo "$id"
             return
         fi
         log "$key is set to a profile that doesn't exist: $id" >&2
     done
+}
+
+# open_app - show the app's window. As a unit of its own: in this service it
+# would be stopped with it, when the scanner is disconnected.
+APP_COMMAND=snaphatch-app
+open_app() {
+    local app
+    app=$(command -v "$APP_COMMAND" || command -v "$HOME/.local/bin/$APP_COMMAND")
+    if [ -z "$app" ]; then
+        log "The button is set to open the snaphatch app, but it isn't installed"
+        notify-send -i dialog-error "The snaphatch app is not installed" \
+            "The scan button is set to open it." 2>/dev/null || true
+    elif ! systemd-run --user --quiet --collect "$app"; then
+        log "Could not start the snaphatch app"
+    fi
 }
 
 # drain_presses - forget presses made while nobody was looking, e.g. during a
@@ -174,6 +190,9 @@ while true; do
         # the pages it has.
         if [ "$profile" = :nothing ]; then
             log "Button pressed ($presses in a row), which does nothing"
+        elif [ "$profile" = :app ]; then
+            log "Button pressed ($presses in a row), opening the app"
+            open_app
         elif log "Button pressed ($presses in a row), scanning${profile:+ with profile $profile}..."
             SNAPHATCH_SOURCE=button "$SCRIPT_DIR/snaphatch-scan" ${profile:+--profile "$profile"}; then
             log "Scan completed successfully"

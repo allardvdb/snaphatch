@@ -59,8 +59,21 @@ check "single deleted: no profile" same "$(gesture_profile 1 2>/dev/null)" ""
 settings
 check "nothing set: no profile"   same "$(gesture_profile 1 2>/dev/null)" ""
 
-settings BUTTON_SINGLE=docs BUTTON_DOUBLE=:nothing
-check "a press can do nothing"    same "$(gesture_profile 2)" :nothing
+settings BUTTON_SINGLE=:app BUTTON_DOUBLE=:nothing
+check "a press can open the app"  same "$(gesture_profile 1)" :app
+check "or do nothing"             same "$(gesture_profile 2)" :nothing
+check "unset: as single"          same "$(gesture_profile 3)" :app
+
+echo "Opening the app:"
+printf '#!/bin/bash\necho "$*" >> "%s/started"\n' "$WORK" > "$WORK/bin/systemd-run"
+chmod +x "$WORK/bin/systemd-run"
+printf '' > "$WORK/poll-notify"
+PATH="$WORK/bin:/usr/bin" HOME="$WORK/nobody" APP_COMMAND=no-such-app RUN=poll open_app
+check "not installed: says so"    grep -q 'not installed' "$WORK/poll-notify"
+check "and starts nothing"        not test -e "$WORK/started"
+printf '#!/bin/bash\n' > "$WORK/bin/snaphatch-app"; chmod +x "$WORK/bin/snaphatch-app"
+PATH="$WORK/bin:$PATH" RUN=poll open_app
+check "starts it outside the button service" grep -qE -- "--user .*bin/snaphatch-app$" "$WORK/started"
 
 echo "Presses during a scan:"
 states no yes no yes no no no

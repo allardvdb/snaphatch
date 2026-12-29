@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=snaphatch
+GenericName=Document scanner
+Comment=Scan with a ScanSnap
+Exec=snaphatch-app
+Icon=snaphatch-app
+Categories=Graphics;Scanning;Qt;
+Keywords=scan;scanner;ScanSnap;PDF;OCR;
+StartupNotify=true
+StartupWMClass=snaphatch-app
+Actions=history;settings;
+
+[Desktop Action history]
+Name=History
+Exec=snaphatch-app --page history
+
+[Desktop Action settings]
+Name=Settings
+Exec=snaphatch-app --page settings

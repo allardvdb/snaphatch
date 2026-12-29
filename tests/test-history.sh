@@ -9,9 +9,9 @@ trap 'rm -rf "$WORK"' EXIT
 source "$TEST_DIR/fakes.sh"
 
 echo "Records:"
-run_scan good SNAPHATCH_SOURCE=command FAKE_PAGES="r w" -- "my name"
+run_scan good SNAPHATCH_SOURCE=app FAKE_PAGES="r w" -- "my name"
 check "success: status"        same "$(record good STATUS)" done
-check "success: source"        same "$(record good SOURCE)" command
+check "success: source"        same "$(record good SOURCE)" app
 check "success: file"          same "$(record good FILE)" "$OUT/my name.pdf"
 check "success: file exists"   [ -f "$OUT/my name.pdf" ]
 check "success: sides, blanks" same "$(record good SIDES) $(record good BLANKS)" "2 1"
