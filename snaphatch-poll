@@ -61,6 +61,53 @@ removed_dir() {
     echo "$1" | sed -n 's/^Removed [0-9]* blank page(s), kept in \(.*\)$/\1/p' | tail -1
 }
 
+# is_stuck - the scanner is connected but accepts no commands. An S1500 does
+# this when it goes to sleep, 15 minutes after it was last used (sooner with a
+# shorter --sleeptimer); after a reset it answers again, still asleep. The
+# driver's trace tells a stuck scanner from one that another program is using.
+is_stuck() {
+    SANE_DEBUG_FUJITSU=20 scanimage --device "$DEVICE" -A 2>&1 | grep -q "Brain-dead scanner"
+}
+
+# reset_scanner - reset its USB connection, as unplugging it would. Needs no
+# root: the udev rules give the logged-in user access.
+USB_DEVICES=/sys/bus/usb/devices
+reset_scanner() {
+    local dir
+    command -v usbreset >/dev/null || { log "Install usbutils to have it reset by itself."; return 1; }
+    for dir in "$USB_DEVICES"/*; do
+        [ "$(cat "$dir/idVendor" 2>/dev/null)" = 04c5 ] || continue
+        [[ "$(cat "$dir/product" 2>/dev/null)" == *ScanSnap* ]] || continue
+        log "The scanner is stuck, resetting its USB connection..."
+        usbreset "$(printf '%03d/%03d' "$(cat "$dir/busnum")" "$(cat "$dir/devnum")")" >/dev/null 2>&1
+        return
+    done
+    return 1
+}
+
+# scanner_answers - after a check that worked
+scanner_answers() {
+    FAILURES=0
+    LAST_RESET=-10
+}
+
+# scanner_failed - after a failed check: reset a scanner that got stuck, again
+# after 10 more failures, and when that doesn't help say so once, as its button
+# does nothing now
+scanner_answers
+scanner_failed() {
+    FAILURES=$((FAILURES + 1))
+    log "Scanner not responding, waiting..."
+    is_stuck || return 0
+    if [ $((FAILURES - LAST_RESET)) -ge 10 ]; then
+        LAST_RESET=$FAILURES
+        reset_scanner || true
+    elif [ "$FAILURES" -eq 5 ]; then
+        notify-send -u critical -i dialog-error "Scanner not responding" \
+            "The scan button does nothing now. Turn the scanner off and on again." 2>/dev/null || true
+    fi
+}
+
 # Sourced (by tests/test-poll.sh): only define the functions above
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
     return 0
@@ -197,9 +244,10 @@ while true; do
         sleep "$DEBOUNCE"
 
     elif [ "$button_state" = "error" ]; then
-        log "Scanner not responding, waiting..."
+        scanner_failed
         sleep 5
     fi
+    [ "$button_state" = error ] || scanner_answers
 
     sleep "$POLL_INTERVAL"
 done
