@@ -2,7 +2,8 @@
 # test-poll.sh - Tests for how ../snaphatch-poll reads snaphatch-scan's output
 #
 # Sources snaphatch-poll (which then only defines its functions) and checks
-# the parsing of `Done:` lines, the choice of error line and markup escaping.
+# the parsing of `Done:` lines, the choice of error line, markup escaping and
+# what happens when the scanner stops answering.
 # No scanner needed.
 # Run: just test   (or: bash tests/test-poll.sh)
 
@@ -72,6 +73,50 @@ check_eq "removed: nothing when none removed" "" \
 echo "Markup:"
 check_eq "escapes & < >" "Tom &amp; Jerry &lt;b&gt;.pdf" \
     "$(echo "Tom & Jerry <b>.pdf" | escape_markup)"
+
+echo "A scanner that stops answering:"
+STUCK=$(mktemp -d)
+mkdir -p "$STUCK/bin"
+printf '#!/bin/bash\necho "$*" >> "%s/poll-notify"\n' "$STUCK" > "$STUCK/bin/notify-send"
+chmod +x "$STUCK/bin/notify-send"
+USB_DEVICES="$STUCK/usb"
+mkdir -p "$USB_DEVICES/3-1" "$USB_DEVICES/3-2"
+echo "Some mouse" > "$USB_DEVICES/3-1/product"
+printf 'ScanSnap S1500\n' > "$USB_DEVICES/3-2/product"
+echo 04c5 > "$USB_DEVICES/3-2/idVendor"; echo 3 > "$USB_DEVICES/3-2/busnum"; echo 41 > "$USB_DEVICES/3-2/devnum"
+printf '#!/bin/bash\necho "$*" >> "%s/resets"\n' "$STUCK" > "$STUCK/bin/usbreset"
+cat > "$STUCK/bin/stuck" <<'EOF'
+#!/bin/bash
+[ -n "${SANE_DEBUG_FUJITSU:-}" ] && echo "[fujitsu] WARNING: Brain-dead scanner. Hitting with stick" >&2
+echo "scanimage: open of device failed: Invalid argument" >&2; exit 1
+EOF
+cat > "$STUCK/bin/busy" <<'EOF'
+#!/bin/bash
+echo "[sanei_usb] sanei_usb_open: libusb complained: Resource busy" >&2; exit 1
+EOF
+chmod +x "$STUCK"/bin/{usbreset,stuck,busy}
+# fails SCANIMAGE N - that many failed checks in a row, with this scanimage
+fails() {
+    cp "$STUCK/bin/$1" "$STUCK/bin/scanimage"
+    printf '' > "$STUCK/resets"; printf '' > "$STUCK/poll-notify"
+    scanner_answers
+    for _ in $(seq "$2"); do PATH="$STUCK/bin:$PATH" scanner_failed >/dev/null; done
+}
+DEVICE=fake
+fails stuck 1
+check_eq "a stuck scanner is reset at once" "003/041" "$(cat "$STUCK/resets")"
+check_eq "without bothering anyone yet" "" "$(cat "$STUCK/poll-notify")"
+printf '' > "$STUCK/resets"
+scanner_answers; cp "$STUCK/bin/busy" "$STUCK/bin/scanimage"; PATH="$STUCK/bin:$PATH" scanner_failed >/dev/null
+cp "$STUCK/bin/stuck" "$STUCK/bin/scanimage"; PATH="$STUCK/bin:$PATH" scanner_failed >/dev/null
+check_eq "also when only the second check shows it" "003/041" "$(cat "$STUCK/resets")"
+fails stuck 9
+check_eq "but not over and over" 1 "$(wc -l < "$STUCK/resets")"
+fails stuck 12
+check_eq "it says so, once, if that doesn't help" 1 "$(grep -c 'not responding' "$STUCK/poll-notify")"
+fails busy 12
+check_eq "one in use by another program is left alone" "" "$(cat "$STUCK/resets" "$STUCK/poll-notify")"
+rm -rf "$STUCK"
 
 echo "No supported scanner:"
 # Run the poll script with a scanimage that lists nothing and a sleep that

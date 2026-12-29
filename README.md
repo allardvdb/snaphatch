@@ -41,6 +41,9 @@ Without Paperless configured, scans are processed locally with ocrmypdf (Dutch +
 - **ImageMagick** (`magick`) - image processing and PDF creation
 - **libnotify** (`notify-send`), **xdg-utils** (`xdg-open`), **xdg-terminal-exec** - desktop notifications
 
+Optional:
+- **usbutils** (`usbreset`) - wakes up a scanner that got stuck
+
 Local mode only:
 - **ocrmypdf** - OCR and PDF creation
 - **tesseract** with `nld` and `eng` language data
@@ -151,6 +154,9 @@ Removed pages are kept as JPEG in `~/.local/state/snaphatch/removed/` for 30 day
 
 ### Scans that can't be delivered
 A scan is never thrown away. If the upload to Paperless fails or times out, the consume folder can't be written, OCR fails, or the scanner stops with an error partway through (such as a paper jam), the scan is saved as a PDF in `~/Documents/snaphatch/failed/`. The "Scan Failed" notification says why and where, and has an "Open folder" button. A partial scan after a jam is not delivered, so you can rescan the whole document. These files are not deleted automatically.
+
+### A scanner that stops answering
+A ScanSnap can get stuck: it is connected, but accepts no commands, so its button does nothing. An S1500 does this when it goes to sleep, about 15 minutes after it was last used. The button service then resets its USB connection (with `usbreset` from **usbutils**), which usually wakes it up. If that doesn't help, a notification asks you to turn the scanner off and on. A scanner that another program is using is left alone.
 
 ### Color detection
 A page counts as color when more than 0.5% of its pixels have over 15% chroma; other pages are converted to grayscale. Chroma is used rather than HSL saturation, because near-white paper with a faint tint has a high HSL saturation.
