@@ -501,8 +501,12 @@ scan_pages() {
         --page-width "$width"
         --page-height "$height"
     )
-    if [ "$STRAIGHTEN" = true ] && has_opt swdeskew; then args+=(--swdeskew=yes); fi
-    case $CROP in auto | card) if has_opt swcrop; then args+=(--swcrop=yes); fi ;; esac
+    # Not --swcrop: fix_edges crops, and straightens what it crops. The driver
+    # trims too far, and leaves background on sheets that are quite crooked
+    case $CROP in
+        auto | card) ;;
+        *) if [ "$STRAIGHTEN" = true ] && has_opt swdeskew; then args+=(--swdeskew=yes); fi ;;
+    esac
     if has_opt swdespeck; then args+=(--swdespeck 2); fi
     if has_opt overscan; then args+=(--overscan On); fi
     if has_opt prepick; then args+=(--prepick On); fi
@@ -545,7 +549,18 @@ page_number() {
 
 # process_pages - remove blank sides, turn the rest upright, reduce color
 process_pages() {
-    local page n sheet
+    local page n sheet whole
+    # Before the blank check: the shadow around a sheet would count as ink
+    if [ "$CROP" = auto ] || [ "$CROP" = card ]; then
+        stage "$PAGECOUNT page(s) scanned — straightening…"
+        cut_out() { fix_edges "$1" "$RESOLUTION" "$STRAIGHTEN" || touch "$1.whole"; }
+        in_parallel cut_out "$WORKDIR"/page-*.tiff
+        whole=$(find "$WORKDIR" -name 'page-*.whole' | wc -l)
+        if [ "$whole" -gt 0 ]; then
+            echo "Found no clear edges on $whole page(s), kept them whole"
+            history_set NOTE "${HISTORY_VALUES[NOTE]:+${HISTORY_VALUES[NOTE]}. }Found no clear edges on $whole page(s), kept them whole"
+        fi
+    fi
     if [ "$SKIP_BLANK" = true ]; then
         stage "$PAGECOUNT page(s) scanned — removing blank pages…"
         for page in "$WORKDIR"/page-*.tiff; do

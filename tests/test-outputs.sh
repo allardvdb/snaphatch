@@ -69,6 +69,21 @@ check "blank sides can be kept"       same "$(made keep)" "x-01.png x-02.png"
 
 echo "Settings:"
 STACK=r
+# A card of 60 x 40 mm at 100 dpi, tilted, on the scanner's gray-blue background
+magick -size 866x1209 "xc:rgb(188,205,211)" -fill "rgb(20,20,20)" \
+    -draw 'translate 430,200 rotate 3 rectangle -118,-79 118,79' "$WORK/pages/card.tiff"
+STACK="card w" scan_as card FORMAT=png IMAGE_SPLIT=side SKIP_BLANK=false CROP=card RESOLUTION=100
+STACK="card" scan_as auto FORMAT=png RESOLUTION=100
+STACK=r scan_as a4 FORMAT=png CROP=a4
+check "card: cut out and straight"  same "$(magick identify -format '%w %h' "$WORK/out card/x-01.png" |
+    awk '{ print ($1 >= 234 && $1 <= 242 && $2 >= 156 && $2 <= 164) }')" 1
+check "card: not left to the driver"  not grep -qE 'swcrop|swdeskew' "$WORK/card-scanimage-args"
+check "card: a page without one stays whole" same "$(magick identify -format '%w %h' "$WORK/out card/x-02.png")" "220 307"
+check "card: and that is noted"       grep -q 'no clear edges' <(record card NOTE)
+check "auto: does the same"           same "$(magick identify -format '%wx%h' "$WORK/out auto/x.png")" \
+    "$(magick identify -format '%wx%h' "$WORK/out card/x-01.png")"
+check "auto: not left to the driver"  not grep -qE 'swcrop|swdeskew' "$WORK/auto-scanimage-args"
+check "a4: straightened by the driver" grep -q 'swdeskew=yes' "$WORK/a4-scanimage-args"
 scan_as res FORMAT=jpg RESOLUTION=1200
 check "resolution: nearest the scanner has" grep -qx 600 "$WORK/res-scanimage-args"
 check "resolution: noted"                   grep -q '1200' <(record res NOTE)

@@ -185,7 +185,7 @@ check "has a maximum time"           grep -qx -- '--max-time' "$WORK/solo-curl-a
 check "keeps nothing when it works"  [ ! -e "$FAILED_DIR/solo.pdf" ]
 
 echo "Scanner options:"
-check "passes probed options"        grep -q '^--swcrop=yes$' "$WORK/solo-scanimage-args"
+check "passes probed options"        grep -q '^--overscan$' "$WORK/solo-scanimage-args"
 check "skips unsupported options"    bash -c "! grep -q '^--prepick$' '$WORK/solo-scanimage-args'"
 # Blank pages are removed by is_blank, not by the scanner
 check "never passes --swskip"        bash -c "! grep -q '^--swskip$' '$WORK/solo-scanimage-args'"
