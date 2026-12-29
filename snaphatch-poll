@@ -1,18 +1,31 @@
 #!/bin/bash
-# snaphatch-poll - Poll the ScanSnap button and run snaphatch-scan (part of snaphatch)
+# snaphatch-poll - Watch the ScanSnap button and run snaphatch-scan (part of snaphatch)
 # Designed to be started/stopped by udev on USB connect/disconnect.
 # Works with any ScanSnap model supported by the SANE fujitsu backend.
+#
+# One, two or three presses scan with the profile in BUTTON_SINGLE,
+# BUTTON_DOUBLE or BUTTON_TRIPLE, or do nothing (:nothing). The scanner reports each press once and not
+# how long it was held, so there is no long press.
 
 POLL_INTERVAL=0.1
-DEBOUNCE=3
+# Presses closer together than this (microseconds) belong together
+PRESS_GAP=500000
 
-# Resolve scan script relative to this script's location
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-SCAN_SCRIPT="$SCRIPT_DIR/snaphatch-scan"
+# shellcheck source=snaphatch-config.sh
+source "$SCRIPT_DIR/snaphatch-config.sh"
+# shellcheck source=snaphatch-caps.sh
+source "$SCRIPT_DIR/snaphatch-caps.sh"
 
 log() {
     # Journald adds its own timestamp; no point duplicating it here.
     echo "$1"
+}
+
+# setting KEY - its current value. Always read in a subshell: load_config never
+# replaces a value that is already set, so loading it here would keep old ones.
+setting() {
+    (load_config; printf '%s' "${!1:-}")
 }
 
 # Auto-detect scanner device (fallback when SCANNER_DEVICE is not set).
@@ -27,38 +40,93 @@ get_button_state() {
     scanimage --device "$DEVICE" -A 2>/dev/null | grep -oP '(?<=--scan\[=\(yes\|no\)\] \[)\w+' || echo "error"
 }
 
-# Notification servers render a small subset of HTML in the body, so a file
-# name or server response with & or < would break or garble it
-escape_markup() {
-    sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+# count_presses - after a first press, how many there are in a row (at most 3).
+# Only waits for more when a double or triple press means something.
+count_presses() {
+    local count=1 last=${EPOCHREALTIME/./}
+    if [ -n "$(setting BUTTON_DOUBLE)$(setting BUTTON_TRIPLE)" ]; then
+        while [ "$count" -lt 3 ] && [ $((${EPOCHREALTIME/./} - last)) -lt "$PRESS_GAP" ]; do
+            if [ "$(get_button_state)" = yes ]; then
+                count=$((count + 1))
+                last=${EPOCHREALTIME/./}
+            fi
+        done
+    fi
+    echo "$count"
 }
 
-# done_target SCAN_OUTPUT - the path or file name from scan's
-# `Done: <path-or-filename> (<pages> pages, <size>)...` line; may contain spaces
-done_target() {
-    echo "$1" | sed -n 's/^Done: \(.*\) ([0-9]* pages, .*$/\1/p' | tail -1
+# gesture_profile PRESSES - the profile id for it, or :nothing (ids have no
+# colon). An unused double or triple
+# press, or one whose profile is gone, counts as a single press; nothing is
+# printed when that has none either (snaphatch-scan's defaults).
+gesture_profile() {
+    local keys=(BUTTON_SINGLE BUTTON_DOUBLE BUTTON_TRIPLE) key id
+    for key in "${keys[$(($1 - 1))]}" BUTTON_SINGLE; do
+        id=$(setting "$key")
+        [ -n "$id" ] || continue
+        [ "$id" != :nothing ] || { echo "$id"; return; }
+        if valid_profile_id "$id" && [ -r "$(profiles_dir)/$id.conf" ]; then
+            echo "$id"
+            return
+        fi
+        log "$key is set to a profile that doesn't exist: $id" >&2
+    done
 }
 
-# error_message SCAN_OUTPUT - the most relevant error line for the notification.
-# scan's own messages come first: after a failed upload, the server's response
-# body follows "Upload failed" and may itself contain "error".
-error_message() {
-    local msg
-    msg=$(echo "$1" | grep -E '^(Error:|Upload failed|No pages)' | tail -1)
-    [ -n "$msg" ] || msg=$(echo "$1" | grep -iE 'error|failed' | tail -1)
-    echo "${msg:-Something went wrong during scanning}"
+# drain_presses - forget presses made while nobody was looking, e.g. during a
+# scan: the scanner reports them afterwards, which would start another one
+drain_presses() {
+    local quiet=0
+    while [ "$quiet" -lt 3 ]; do
+        if [ "$(get_button_state)" = yes ]; then quiet=0; else quiet=$((quiet + 1)); fi
+    done
 }
 
-# kept_file SCAN_OUTPUT - the PDF that scan kept in scanner-inbox/failed/,
-# from its `Error: <reason>; scan kept as <path>` line; empty if none
-kept_file() {
-    echo "$1" | sed -n 's/^Error: .*; scan kept as \(.*\)$/\1/p' | tail -1
+# is_stuck - the scanner is connected but accepts no commands. An S1500 does
+# this when it goes to sleep, 15 minutes after it was last used (sooner with a
+# shorter --sleeptimer); after a reset it answers again, still asleep. The
+# driver's trace tells a stuck scanner from one that another program is using.
+is_stuck() {
+    SANE_DEBUG_FUJITSU=20 scanimage --device "$DEVICE" -A 2>&1 | grep -q "Brain-dead scanner"
 }
 
-# removed_dir SCAN_OUTPUT - the folder snaphatch-scan put removed blank pages
-# in, from its `Removed N blank page(s), kept in <dir>` line; empty if none
-removed_dir() {
-    echo "$1" | sed -n 's/^Removed [0-9]* blank page(s), kept in \(.*\)$/\1/p' | tail -1
+# reset_scanner - reset its USB connection, as unplugging it would. Needs no
+# root: the udev rules give the logged-in user access.
+USB_DEVICES=/sys/bus/usb/devices
+reset_scanner() {
+    local dir
+    command -v usbreset >/dev/null || { log "Install usbutils to have it reset by itself."; return 1; }
+    for dir in "$USB_DEVICES"/*; do
+        [ "$(cat "$dir/idVendor" 2>/dev/null)" = 04c5 ] || continue
+        [[ "$(cat "$dir/product" 2>/dev/null)" == *ScanSnap* ]] || continue
+        log "The scanner is stuck, resetting its USB connection..."
+        usbreset "$(printf '%03d/%03d' "$(cat "$dir/busnum")" "$(cat "$dir/devnum")")" >/dev/null 2>&1
+        return
+    done
+    return 1
+}
+
+# scanner_answers - after a check that worked
+scanner_answers() {
+    FAILURES=0
+    LAST_RESET=-10
+}
+
+# scanner_failed - after a failed check: reset a scanner that got stuck, again
+# after 10 more failures, and when that doesn't help say so once, as its button
+# does nothing now
+scanner_answers
+scanner_failed() {
+    FAILURES=$((FAILURES + 1))
+    log "Scanner not responding, waiting..."
+    is_stuck || return 0
+    if [ $((FAILURES - LAST_RESET)) -ge 10 ]; then
+        LAST_RESET=$FAILURES
+        reset_scanner || true
+    elif [ "$FAILURES" -eq 5 ] && [ "$(setting NOTIFICATIONS)" != none ]; then
+        notify-send -u critical -i dialog-error "Scanner not responding" \
+            "The scan button does nothing now. Turn the scanner off and on again." 2>/dev/null || true
+    fi
 }
 
 # Sourced (by tests/test-poll.sh): only define the functions above
@@ -66,18 +134,11 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
     return 0
 fi
 
-# shellcheck source=snaphatch-config.sh
-source "$SCRIPT_DIR/snaphatch-config.sh"
-load_config
-
-# Remove the scan log if the service is stopped mid-scan
-trap 'rm -f "${SCAN_LOG:-}"' EXIT
 trap 'exit 143' TERM INT
 
-# Scanner device — from env or auto-detect
-if [ -n "$SCANNER_DEVICE" ]; then
-    DEVICE="$SCANNER_DEVICE"
-else
+# Scanner device — from the settings or auto-detect
+DEVICE=$(setting SCANNER_DEVICE)
+if [ -z "$DEVICE" ]; then
     # Right after plug-in SANE may not list the scanner yet: retry for ~30s
     for _ in $(seq 15); do
         DEVICE=$(detect_device)
@@ -98,108 +159,33 @@ log "Starting button poll for $DEVICE"
 
 # Wait for scanner to be ready
 sleep 2
+save_capabilities "$DEVICE" "$(scanimage --device "$DEVICE" -A 2>/dev/null)"
+drain_presses
 
 # Main polling loop
 while true; do
     button_state=$(get_button_state)
 
     if [ "$button_state" = "yes" ]; then
-        log "Button pressed! Starting scan..."
-
-        # Send the initial popup WITHOUT -r (so it actually pops up) and
-        # capture the server-assigned ID via --print-id. -t 0 keeps the
-        # popup alive for the whole scan so stage updates from `scan` can
-        # replace it visibly (a -r against an expired popup lands silently
-        # in notification history). `scan` inherits NOTIFY_ID via env.
-        NOTIFY_ID=$(notify-send --print-id -t 0 -i scanner \
-            "Scanning" "Starting scan…" 2>/dev/null) || NOTIFY_ID=""
-        export NOTIFY_ID
-
-        # Stream scan output through tee so the journal sees each line as it
-        # happens — otherwise `SCAN_OUTPUT=$(...)` captures the whole run
-        # into memory and the journal gets everything in one burst at the
-        # end (with identical timestamps).
-        SCAN_LOG=$(mktemp)
-        "$SCAN_SCRIPT" 2>&1 | tee "$SCAN_LOG"
-        if [ "${PIPESTATUS[0]}" -eq 0 ]; then
-            SCAN_OK=true
-        else
-            SCAN_OK=false
-        fi
-        SCAN_OUTPUT=$(cat "$SCAN_LOG")
-        rm -f "$SCAN_LOG"
-
-        # Pick up NOTIFY_ID if scan captured one itself (manual run) or updated
-        # it during the pipeline. `export` is a no-op for bash builtins we already
-        # `export`ed, but the value is what matters — scan's notify_progress
-        # assigns NOTIFY_ID in its own process so we can't see changes; rely on
-        # our own captured ID above. If it's empty (notify-send missing/failed),
-        # the helper falls back to sending without -r.
-        replace_args=()
-        [ -n "$NOTIFY_ID" ] && replace_args=(-r "$NOTIFY_ID")
-
-        if [ "$SCAN_OK" = true ]; then
+        presses=$(count_presses)
+        profile=$(gesture_profile "$presses")
+        # snaphatch-scan shows the notifications and records the result. In the
+        # foreground, so that stopping the service waits until it has saved
+        # the pages it has.
+        if [ "$profile" = :nothing ]; then
+            log "Button pressed ($presses in a row), which does nothing"
+        elif log "Button pressed ($presses in a row), scanning${profile:+ with profile $profile}..."
+            SNAPHATCH_SOURCE=button "$SCRIPT_DIR/snaphatch-scan" ${profile:+--profile "$profile"}; then
             log "Scan completed successfully"
-            # `scan` logs `Done: <path-or-filename> (<pages> pages, <size>)`; pull
-            # that out so the notification can show what was actually produced.
-            DONE_TARGET=$(done_target "$SCAN_OUTPUT")
-            DONE_NAME=$(basename "$DONE_TARGET" | escape_markup)
-            # e.g. " (1 blank page(s) removed)", from the scan script's output
-            REMOVED=$(echo "$SCAN_OUTPUT" | grep -oP '(?<=^Removed )\d+(?= blank page)' || true)
-            NOTE=""
-            [ -n "$REMOVED" ] && NOTE=" ($REMOVED blank page(s) removed)"
-            # "Show" opens the folder with the removed pages, to check them
-            REMOVED_DIR=$(removed_dir "$SCAN_OUTPUT")
-            show_action=()
-            [ -n "$REMOVED_DIR" ] && show_action=(--action="show=Show")
-            # Send clickable desktop notification (in background to not block polling).
-            if [ -n "$PAPERLESS_URL" ]; then
-                (
-                    ACTION=$(notify-send "${replace_args[@]}" -i scanner --action="open=Open in Paperless" "${show_action[@]}" \
-                        "Scan Complete" "Uploaded $DONE_NAME to Paperless$NOTE" 2>/dev/null)
-                    [ "$ACTION" = "open" ] && xdg-open "$PAPERLESS_URL" 2>/dev/null
-                    [ "$ACTION" = "show" ] && xdg-open "$REMOVED_DIR" 2>/dev/null
-                ) &
-            elif [ -n "$PAPERLESS_CONSUME_DIR" ]; then
-                (
-                    ACTION=$(notify-send "${replace_args[@]}" -i scanner --action="open=Open" "${show_action[@]}" \
-                        "Scan Complete" "Saved $DONE_NAME to consume folder$NOTE" 2>/dev/null)
-                    [ "$ACTION" = "open" ] && xdg-open "$DONE_TARGET" 2>/dev/null
-                    [ "$ACTION" = "show" ] && xdg-open "$REMOVED_DIR" 2>/dev/null
-                ) &
-            else
-                (
-                    ACTION=$(notify-send "${replace_args[@]}" -i scanner --action="open=Open" "${show_action[@]}" \
-                        "Scan Complete" "Saved $DONE_NAME to the snaphatch folder$NOTE" 2>/dev/null)
-                    [ "$ACTION" = "open" ] && xdg-open "$DONE_TARGET" 2>/dev/null
-                    [ "$ACTION" = "show" ] && xdg-open "$REMOVED_DIR" 2>/dev/null
-                ) &
-            fi
         else
             log "Scan failed"
-            ERROR_MSG=$(error_message "$SCAN_OUTPUT" | escape_markup)
-            KEPT=$(kept_file "$SCAN_OUTPUT")
-            folder_action=()
-            [ -n "$KEPT" ] && folder_action=(--action="folder=Open folder")
-            (
-                ACTION=$(notify-send "${replace_args[@]}" -u critical -i dialog-error --action="logs=View Logs" \
-                    "${folder_action[@]}" "Scan Failed" "$ERROR_MSG" 2>/dev/null)
-                [ "$ACTION" = "folder" ] && xdg-open "$(dirname "$KEPT")" 2>/dev/null
-                # Wrap in sh -c so the terminal stays open after the logs are shown
-                # (otherwise xdg-terminal-exec closes as soon as journalctl exits).
-                # POSIX read: `read -rp` without a variable fails in dash.
-                [ "$ACTION" = "logs" ] && xdg-terminal-exec sh -c 'journalctl --user -u snaphatch.service -n 200 --no-pager; echo; printf "Press Enter to close..."; read -r _' 2>/dev/null
-            ) &
         fi
-
-        # Debounce - wait before polling again to let button release
-        log "Waiting for button release..."
-        sleep "$DEBOUNCE"
-
+        drain_presses
     elif [ "$button_state" = "error" ]; then
-        log "Scanner not responding, waiting..."
+        scanner_failed
         sleep 5
     fi
+    [ "$button_state" = error ] || scanner_answers
 
     sleep "$POLL_INTERVAL"
 done

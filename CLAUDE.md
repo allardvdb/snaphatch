@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-snaphatch: one-button scanning for Fujitsu ScanSnap scanners on Linux. Press the hardware button, get a PDF. Supports three delivery modes: upload to Paperless-ngx via API, write to a Paperless consume folder, or local OCR via ocrmypdf. Pure bash scripts orchestrated by a `justfile`.
+snaphatch: one-button scanning for Fujitsu ScanSnap scanners on Linux. Press the hardware button, get a PDF. Supports three delivery modes: upload to Paperless-ngx via API, write to a Paperless consume folder, or local OCR via ocrmypdf. Bash scripts orchestrated by a `justfile`.
 
 It was called ix500-linux until it grew beyond the iX500; it auto-detects any ScanSnap model supported by the SANE `fujitsu` backend. Scanner detection matches `fujitsu:ScanSnap [^:]+:\d+` across `scanimage -L` output, and the udev rule matches USB vendor `04c5` + product string containing "ScanSnap". `just install` migrates an ix500-linux install (see Installation).
 
@@ -13,15 +13,22 @@ It was called ix500-linux until it grew beyond the iX500; it auto-detects any Sc
 The system has these components forming a hardware-to-PDF pipeline. The scripts are installed together in `~/.local/lib/snaphatch/`; only `~/.local/bin/snaphatch` (a symlink) is on `PATH`.
 
 1. **`99-snaphatch.rules`** — Udev rule that tags any ScanSnap (USB vendor `04c5`, product string matching `*ScanSnap*`) for systemd, gives it the alias `/dev/scansnap` and sets `SYSTEMD_USER_WANTS=snaphatch.service`, so every logged-in user's manager starts the service when it is connected. No `RUN` and no user name. It deliberately has no `ACTION=="add"`: a rule that sets `TAG+="systemd"` must also match "change" events, or the device unit disappears after the first one
-2. **`snaphatch.service`** — Systemd user service that runs `snaphatch-poll`; restarts on failure with 5s delay. It reads the config with `EnvironmentFile=`. `BindsTo=dev-scansnap.device` stops it when the scanner is disconnected. It has no `[Install]` section: udev starts it, also at login when the scanner is already connected. Starting or restarting it without a scanner connected waits up to 90s for the device, so `just install` and `snaphatch restart` check `dev-scansnap.device` first
-3. **`snaphatch-poll`** — Bash script polling the scanner button every 0.1s via `scanimage -A`; runs `snaphatch-scan` on press with 3s debounce; sends clickable desktop notifications (open Paperless/file on success, "Show" for removed blank pages, view logs and "Open folder" on failure). Without `SCANNER_DEVICE` it retries detection for ~30s, then exits 0 (so `Restart=on-failure` doesn't loop) when no ScanSnap the fujitsu backend supports is found, e.g. an epjitsu model
-4. **`snaphatch-scan`** — Bash script that drives the actual scanning: duplex TIFF capture at 300 DPI with bleed margin → blank page removal (ink coverage after a 50% threshold, so bleed-through does not count) → optional per-page color/grayscale detection (chroma) → JPEG-compressed PDF via ImageMagick → delivery via API upload, consume folder, or local OCR. Removed blank pages are saved as JPEG in `~/.local/state/snaphatch/removed/` and pruned after 30 days. A scan is never lost: when it can't be delivered (scanimage fails after one or more pages, e.g. a jam; a failed upload; an unwritable consume folder; failed OCR), `keep_failed` puts a PDF in `<documents>/snaphatch/failed/` (never pruned) and the error line says where. A partial scan after a jam is not delivered. Its page-processing functions (`is_blank`, `is_color`, `make_pdf`, `paperless_curl`, `documents_dir`) sit above `main`, which only runs when the file is executed, not sourced
+2. **`snaphatch.service`** — Systemd user service that runs `snaphatch-poll`; restarts on failure with 5s delay. It has no `EnvironmentFile=`: the scripts read the config themselves, and environment values would win over later changes. `BindsTo=dev-scansnap.device` stops it when the scanner is disconnected. It has no `[Install]` section: udev starts it, also at login when the scanner is already connected. Starting or restarting it without a scanner connected waits up to 90s for the device, so `just install` and `snaphatch restart` check `dev-scansnap.device` first
+3. **`snaphatch-poll`** — Polls the scanner button every 0.1s via `scanimage -A`. The scanner reports each press once, not how long it is held. `count_presses` counts presses within 0.5s of each other (only when a double or triple press is configured), `gesture_profile` maps the count to a profile id (or `:nothing`), and `snaphatch-scan` runs in the foreground, so stopping the service waits until it has saved its pages. Presses during a scan are dropped (`drain_presses`). When checks keep failing and the driver's trace says the scanner is stuck (not merely in use), `scanner_failed` resets its USB connection with `usbreset`, and notifies once if that doesn't help. It saves the scanner's capabilities at the start, as it holds the scanner. Without `SCANNER_DEVICE` it retries detection for ~30s, then exits 0 (so `Restart=on-failure` doesn't loop) when no ScanSnap the fujitsu backend supports is found, e.g. an epjitsu model
+4. **`snaphatch-scan`** — Bash script that drives the actual scanning: duplex TIFF capture at 300 DPI with bleed margin → blank page removal (ink coverage after a 50% threshold, so bleed-through does not count) → optional per-page color/grayscale detection (chroma) → JPEG-compressed PDF via ImageMagick → delivery via API upload, consume folder, or local OCR. Removed blank pages are saved as JPEG in `~/.local/state/snaphatch/removed/` and pruned after 30 days. A scan is never lost: when it can't be delivered (scanimage fails after one or more pages, e.g. a jam; a failed upload; an unwritable consume folder; failed OCR), `keep_failed` puts a PDF in `<documents>/snaphatch/failed/` (never pruned) and the error line says where. A partial scan after a jam is not delivered. What can't be written there stays in the work folder (`keep_workdir`). Page images are only changed through `edit_page`, which replaces them in one step, so a scan stopped at any moment still has whole pages. Its page-processing functions (`is_blank`, `is_color`, `make_pdf`, `paperless_curl`, `documents_dir`) sit above `main`, which only runs when the file is executed, not sourced. Don't give `JPEG_QUALITY` or `OCR_LANGS` a default before `load_profile`: it would count as set in the environment and beat the profile
 5. **`snaphatch`** — The command: `scan [name]` runs `snaphatch-scan`; `status`, `logs` and `restart` wrap `systemctl`/`journalctl` for `snaphatch.service`. It finds the other scripts next to itself through `readlink -f`, so it works through the symlink
 6. **`snaphatch-config.sh`** — Sourced by `snaphatch-scan` and `snaphatch-poll`: `load_config` parses the config file (never sources it), exporting only known keys that aren't already set in the environment
+7. **`snaphatch-caps.sh`, `snaphatch-history.sh`, `snaphatch-desktop.sh`, `snaphatch-image.sh`** — Sourced by `snaphatch-scan`: scanner capabilities, attempt records, notifications, and page images
 
-**Output coupling:** `snaphatch-poll` builds its notifications by parsing `snaphatch-scan`'s stdout: the `Done: <path> (<N> pages, <size>)` line (file to open; the path may contain spaces), the `Removed N blank page(s), kept in <dir>` line (count and "Show" folder), and on failure the last line starting with `Error:`, `Upload failed` or `No pages`, plus `; scan kept as <path>` for "Open folder". Changing those messages breaks the notifications; `tests/test-poll.sh` covers the parsing.
+**History and output:** `snaphatch-scan` runs `main` in a pipeline into `tee`, so each attempt has a `log` next to its `record` (`snaphatch-history.sh`; the keys are listed there). Anything that shows results reads the record, never the output. `SNAPHATCH_ATTEMPT` sets the attempt's folder, `SNAPHATCH_SOURCE` says who started it (`button`, `command`). A `flock` on `~/.local/state/snaphatch/lock` allows one scan at a time; it is taken before the button service is paused, and background notification shells close its descriptor (9).
 
-**Notification ownership:** when `snaphatch-poll` runs `snaphatch-scan`, it exports `NOTIFY_ID` (the ID of its "Starting scan…" popup, possibly empty) and sends the final notification itself; `snaphatch-scan` only replaces that popup with progress stages. A standalone run creates its own popup and replaces it with a final, expiring notification on exit. Progress updates must not use `-u low`: GNOME never shows low-urgency banners and keeps the old urgency for the notification that replaces them.
+**Notifications:** `snaphatch-scan` sends them all (`snaphatch-desktop.sh`): one popup with progress stages, replaced by a final one with buttons. They must not use `-u low`: GNOME never shows low-urgency banners and keeps the old urgency for the notification that replaces them.
+
+**Profiles:** `load_profile` reads `profiles/<id>.conf` into `SNAPHATCH_<KEY>` variables, `validate_profile` checks them before paper is fed, and `apply_settings` in `snaphatch-scan` fills in the defaults. Order: environment, profile, `snaphatch.conf`. A new key needs an entry in `PROFILE_KEYS`, a check, a default and the README table.
+
+**Straightening and cropping:** with `CROP=auto` or `card` (now the same) the driver neither crops nor straightens; `fix_edges` (`snaphatch-image.sh`) does, before the blank check. It finds the sheet by its sharp edges, because the scanner's background is as light as white paper and the shadow is soft; brightness alone doesn't work. Three clear sides are enough. When in doubt it fails and the page stays whole.
+
+**Page order:** sheets are paired by the scanner's page number (`sheet_of`), before blank sides are removed. Output is built under neutral names, because ImageMagick gives `%`, `:` and `[` in file names a meaning; `store` gives it its real name.
 
 ### Three modes
 
@@ -45,7 +52,7 @@ Determined automatically by the settings:
 
 ### Configuration
 
-The config file holds plain `KEY=value` lines (valid for systemd's `EnvironmentFile=`). Known keys (the installer manages the first six; `BLANK_THRESHOLD` and `JPEG_QUALITY` are added by hand, and the installer keeps any line it doesn't manage, including comments):
+The config file holds plain `KEY=value` lines. Known keys (the installer manages the first six; `BLANK_THRESHOLD` and `JPEG_QUALITY` are added by hand, and the installer keeps any line it doesn't manage, including comments):
 - `SCANNER_DEVICE` — SANE device string (detected at install time, falls back to auto-detect if unset)
 - `COLOR_DETECT` — `true` (default) or `false`; whether to auto-detect color vs grayscale per page
 - `PAPERLESS_URL` — Paperless-ngx base URL (API mode)
@@ -81,10 +88,10 @@ From the repository, via `just`:
 ## Development
 
 - **The service runs installed copies.** `just install` copies the scripts to `~/.local/lib/snaphatch/`. Edits in the repo only take effect after re-running `just install` (or copying the scripts there), then `snaphatch restart`.
-- **Config changes:** `snaphatch-scan` reads the config file on every run; the service reads it (`EnvironmentFile=`) when it starts, so run `snaphatch restart` after editing it. Nothing is pushed into the session environment, and no logout is needed.
+- **Config changes:** `snaphatch-scan` reads the config file on every run; the service reads it on every button press; only `SCANNER_DEVICE` needs a `snaphatch restart`. Nothing is pushed into the session environment, and no logout is needed.
 - **The installer stops the service** while it detects the scanner (the poll loop makes `scanimage -L` return nothing), and an `EXIT` trap starts it again if the install stops early, but only if it was running before. During a migration that is the old `scan-button.service`: the old install is removed only after the new one is in place.
-- **Tests:** `just test` runs all five suites; run one with `bash tests/test-<name>.sh`. `test-scan.sh` sources `snaphatch-scan` (with `SNAPHATCH_CONFIG` pointing nowhere) and checks the page functions on synthetic ImageMagick pages. `test-upload.sh` runs `snaphatch-scan` end-to-end with fake `scanimage`, `curl`, `notify-send`, `systemctl`, `ocrmypdf` and `xdg-user-dir` first on `PATH` and temporary XDG directories, and checks curl, scanimage and notify-send arguments, the config file, the paths, kept scans and the manual-scan pause. `test-poll.sh` sources `snaphatch-poll`, which then stops after defining its functions, and checks its output parsing. `test-install.sh` runs `just install` and `just uninstall` with scripted answers against a temporary `HOME` and `SNAPHATCH_UDEV_DIR`, with fake `systemctl`, `sudo`, `udevadm`, `scanimage`, `lsusb` and `curl` first on `PATH` (it refuses to run if a real one would be used; the fake `sudo` only runs `rm` inside the test directory), including the migration from an ix500-linux install. `test-cli.sh` checks the `snaphatch` dispatcher. Tests need `magick` and `pdfimages` (poppler-utils).
-- **Manual scan:** the poll loop holds the scanner, so a manual run stops `snaphatch.service` while it scans and starts it again from the `EXIT` trap. It never does this when the service itself runs `snaphatch-scan` (inherited `NOTIFY_ID`, or its own cgroup is the service's), since stopping the service would kill the scan.
+- **Tests:** `just test` runs every `tests/test-*.sh` in parallel (`tests/run-all.sh NAME...` for some; `VERBOSE=1` shows passing ones). `tests/fakes.sh` holds the fake scanner and desktop. `test-scan.sh` sources `snaphatch-scan` (with `SNAPHATCH_CONFIG` pointing nowhere) and checks the page functions on synthetic ImageMagick pages. `test-upload.sh` runs `snaphatch-scan` end-to-end with fake `scanimage`, `curl`, `notify-send`, `systemctl`, `ocrmypdf` and `xdg-user-dir` first on `PATH` and temporary XDG directories, and checks curl, scanimage and notify-send arguments, the config file, the paths, kept scans and the manual-scan pause. `test-poll.sh` sources `snaphatch-poll`, which then stops after defining its functions, and also runs it whole with a fake scanner. `test-install.sh` runs `just install` and `just uninstall` with scripted answers against a temporary `HOME` and `SNAPHATCH_UDEV_DIR`, with fake `systemctl`, `sudo`, `udevadm`, `scanimage`, `lsusb` and `curl` first on `PATH` (it refuses to run if a real one would be used; the fake `sudo` only runs `rm` inside the test directory), including the migration from an ix500-linux install. `test-cli.sh` checks the `snaphatch` dispatcher. Tests need `magick` and `pdfimages` (poppler-utils).
+- **Manual scan:** the poll loop holds the scanner, so a manual run stops `snaphatch.service` while it scans and starts it again from the `EXIT` trap. It never does this when the service itself runs `snaphatch-scan` (`SNAPHATCH_SOURCE=button`, or its own cgroup is the service's), since stopping the service would kill the scan.
 
 ## Installation
 
@@ -102,7 +109,7 @@ The interactive installer detects the scanner, asks for mode and preferences, wr
 **All modes:**
 - **SANE** (`scanimage`) — scanner driver interface
 - **ImageMagick** (`magick`) — image manipulation and color analysis
-- **notify-send**, **xdg-open**, **xdg-terminal-exec** — desktop notifications
+- **notify-send**, **xdg-open** — desktop notifications
 - **xdg-user-dir** (optional) — the documents folder; `~/Documents` without it
 
 **Local mode only:**
@@ -130,8 +137,8 @@ The interactive installer detects the scanner, asks for mode and preferences, wr
 | Color detection | `COLOR_DETECT` (default: true) | `snaphatch.conf` / `snaphatch-scan` |
 | Color threshold | >0.5% of pixels with >15% chroma | `snaphatch-scan` |
 | Button poll interval | 0.1s | `snaphatch-poll` |
-| Debounce period | 3s | `snaphatch-poll` |
-| OCR languages | `nld+eng` | `snaphatch-scan` (local mode only) |
+| Longest gap between presses in a row | 0.5s | `snaphatch-poll` (`PRESS_GAP`) |
+| OCR languages | `nld+eng` (`OCR_LANGS`) | `snaphatch-scan` |
 | ocrmypdf JPEG quality | 60 | `snaphatch-scan` (local mode only) |
 
 ## Conventions
@@ -146,7 +153,6 @@ The interactive installer detects the scanner, asks for mode and preferences, wr
 - The scripts find each other relative to their own location (`BASH_SOURCE`, `readlink -f` in the dispatcher).
 - Scanner detection in both `snaphatch-scan` and `snaphatch-poll` uses the regex `fujitsu:ScanSnap [^:]+:\d+` so any ScanSnap model is matched; the installer lists all detected devices and asks the user to pick when more than one is present.
 - `snaphatch-scan` probes `scanimage -A` per run and only passes options the specific scanner exposes (via a `has_opt` helper). The iX500 has `--overscan`/`--prepick` but the S1500 does not — setting those on an S1500 produces a "readonly option" warning. Keep this probe in place when adding new scan options.
-- On failure, `snaphatch-poll`'s "View Logs" notification action opens a terminal wrapped in `sh -c '…; printf "Press Enter…"; read -r _'` — without the trailing `read`, the terminal exits before the user can see anything. Keep it POSIX: `/bin/sh` is dash on Debian/Ubuntu, where `read -rp` fails.
 
 ## Platform
 
