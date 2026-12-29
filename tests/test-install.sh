@@ -141,7 +141,9 @@ check "keeps PAPERLESS_CA"               grep -qx 'PAPERLESS_CA=/etc/ca.pem' "$(
 check "device without the quotes"        grep -qx 'SCANNER_DEVICE=fujitsu:ScanSnap iX500:1' "$(conf keep)"
 check "writes the header once"           [ "$(grep -cE '^# (Scanner|snaphatch) configuration' "$(conf keep)")" -eq 1 ]
 check "config is private"                [ "$(stat -c %a "$(conf keep)")" = 600 ]
-check "unit reads the config"            grep -qx 'EnvironmentFile=-%h/.config/snaphatch/snaphatch.conf' "$WORK/keep/.config/systemd/user/snaphatch.service"
+# Values in the environment win over the file, so they would go stale
+check "unit leaves the settings to the scripts" bash -c "! grep -q '^EnvironmentFile=' '$WORK/keep/.config/systemd/user/snaphatch.service'"
+check "installs every script file"       bash -c "for f in '$ROOT'/snaphatch-*.sh; do [ -f '$WORK/keep/.local/lib/snaphatch/'\$(basename \"\$f\") ] || exit 1; done"
 # systemd reads the file on every start; nothing is pushed into the session
 check "pushes nothing to the session"    bash -c "! grep -q set-environment '$WORK/keep-systemctl'"
 check "restarts the service"             grep -qx -- '--user restart snaphatch.service' "$WORK/keep-systemctl"
@@ -288,6 +290,21 @@ printf 'n\n' | env RUN=uninstall HOME="$WORK/uninstall" PATH="$WORK/bin:$PATH" $
     just --justfile "$ROOT/justfile" uninstall > "$WORK/uninstall-out" 2>&1
 check "caller's XDG dirs untouched"          [ ! -e "$WORK/caller" ]
 check "uninstall: keeps config when declined" bash -c "[ -f '$(conf uninstall)' ] && [ ! -e '$WORK/uninstall/.local/lib/snaphatch' ] && [ ! -L '$WORK/uninstall/.local/bin/snaphatch' ]"
+
+if python3 -c 'import PySide6' 2>/dev/null; then
+    echo "The app:"
+    RUN_NAME=uninstall
+    H="$WORK/uninstall"
+    run_just() {
+        printf 'n\n' | env RUN=uninstall HOME="$H" PATH="$WORK/bin:$PATH" $(xdg_env uninstall) XDG_DATA_HOME="$H/share" \
+            SNAPHATCH_UDEV_DIR="$H/udev" just --justfile "$ROOT/justfile" "$1" > "$H-out" 2>&1
+    }
+    run_just install-app
+    check "app: starts from its link"         env HOME="$H" "$H/.local/bin/snaphatch-app" --help > /dev/null
+    check "app: menu entry and icon"          bash -c "[ -f '$H/share/applications/snaphatch-app.desktop' ] && [ -s '$H/share/icons/hicolor/48x48/apps/snaphatch-app.png' ]"
+    run_just uninstall
+    check "app: uninstall removes it all"     [ -z "$(find "$H" -name '*snaphatch-app*')" ]
+fi
 
 echo
 echo "$PASS passed, $FAIL failed"

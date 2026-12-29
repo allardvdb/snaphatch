@@ -1,0 +1,19 @@
+#!/usr/bin/python3
+"""Write the application icon as PNG files: make-icons FOLDER (an hicolor theme folder)."""
+import os
+import sys
+from pathlib import Path
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from PySide6.QtGui import QGuiApplication  # noqa: E402
+
+from snaphatch_app.icon import draw  # noqa: E402
+
+app = QGuiApplication([])
+for size in (16, 22, 24, 32, 48, 64, 128, 256):
+    target = Path(sys.argv[1]) / f"{size}x{size}" / "apps" / "snaphatch-app.png"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not draw(size).save(str(target)):
+        sys.exit(f"could not write {target}")

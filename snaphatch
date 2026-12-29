@@ -11,7 +11,11 @@ usage() {
 Usage: snaphatch <command>
 
 Commands:
-  scan [name]   Scan now; the PDF is named name.pdf (default: scan-<date>-<time>)
+  scan [--profile ID] [name]
+                Scan now, with a profile's settings if given; the file is
+                called name (default: scan-<date>-<time>)
+  profiles      List the profiles: id and name
+  capabilities  Show what the scanner supports, as last seen
   status        Show the scan button service
   logs          Follow the scan button service's log
   restart       Restart the scan button service
@@ -23,6 +27,17 @@ case "${1:-}" in
     scan)
         shift
         exec "$DIR/snaphatch-scan" "$@"
+        ;;
+    profiles)
+        source "$DIR/snaphatch-config.sh"
+        list_profiles
+        ;;
+    capabilities)
+        source "$DIR/snaphatch-caps.sh"
+        if ! cat "$(capabilities_file)" 2>/dev/null; then
+            echo "No scanner seen yet: connect one and scan or press its button."
+            exit 1
+        fi
         ;;
     status)
         exec systemctl --user status snaphatch.service

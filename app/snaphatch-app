@@ -1,0 +1,11 @@
+#!/usr/bin/python3
+"""Start the snaphatch tray icon and window."""
+import sys
+from pathlib import Path
+
+# The package lives beside this file, also when this is run through a symlink
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from snaphatch_app.__main__ import main  # noqa: E402
+
+sys.exit(main())

@@ -37,14 +37,14 @@ install:
     echo
 
     # --- Load existing settings (if any) for use as defaults ---
-    # Read by snaphatch.service (EnvironmentFile=) and by the scripts
+    # Read by the scripts
     ENV_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/snaphatch"
     ENV_FILE="$ENV_DIR/snaphatch.conf"
     OLD_ENV_FILE="$HOME/.config/environment.d/paperless.conf"
     # Overridable so the tests never touch the host's /etc
     UDEV_RULES_DIR="${SNAPHATCH_UDEV_DIR:-/etc/udev/rules.d}"
     # Settings snaphatch reads (same list as SNAPHATCH_KEYS in snaphatch-config.sh)
-    SNAPHATCH_KEYS="SCANNER_DEVICE COLOR_DETECT PAPERLESS_URL PAPERLESS_TOKEN PAPERLESS_CA PAPERLESS_CONSUME_DIR BLANK_THRESHOLD JPEG_QUALITY"
+    SNAPHATCH_KEYS="SCANNER_DEVICE COLOR_DETECT PAPERLESS_URL PAPERLESS_TOKEN PAPERLESS_CA PAPERLESS_CONSUME_DIR BLANK_THRESHOLD JPEG_QUALITY OCR_LANGS NOTIFICATIONS BUTTON_SINGLE BUTTON_DOUBLE BUTTON_TRIPLE"
 
     # documents_dir - as in snaphatch-scan: xdg-user-dir DOCUMENTS, or
     # ~/Documents when that is missing or answers $HOME
@@ -199,7 +199,6 @@ install:
     # Notification dependencies
     check_cmd notify-send "libnotify" || DEPS_OK=false
     check_cmd xdg-open "xdg-utils" || DEPS_OK=false
-    check_cmd xdg-terminal-exec "" || DEPS_OK=false
 
     echo
 
@@ -442,7 +441,7 @@ install:
     LIB_DIR="$HOME/.local/lib/snaphatch"
     mkdir -p "$LIB_DIR"
     install -m 0755 "$SCRIPT_DIR/snaphatch" "$SCRIPT_DIR/snaphatch-scan" "$SCRIPT_DIR/snaphatch-poll" "$LIB_DIR/"
-    install -m 0644 "$SCRIPT_DIR/snaphatch-config.sh" "$LIB_DIR/"
+    install -m 0644 "$SCRIPT_DIR"/snaphatch-{config,caps,history,desktop,image}.sh "$LIB_DIR/"
     mkdir -p "$HOME/.local/bin"
     ln -sfn "$LIB_DIR/snaphatch" "$HOME/.local/bin/snaphatch"
     ok "Scripts installed to ~/.local/lib/snaphatch/, command ~/.local/bin/snaphatch"
@@ -465,8 +464,8 @@ install:
     echo
     echo "Activating..."
 
-    # No need to push settings into the systemd session: the service reads
-    # the config file (EnvironmentFile=) every time it starts
+    # No need to push settings into the systemd session: the scripts read the
+    # config file themselves
     systemctl --user daemon-reload
     sudo udevadm control --reload-rules
     sudo udevadm trigger
@@ -571,6 +570,24 @@ install:
         echo "  Paperless token, in their environment until you next log out."
     fi
 
+# Install the tray icon and window for this user (after `just install`; needs PySide6)
+install-app:
+    #!/usr/bin/env bash
+    set -e
+    if ! python3 -c 'import PySide6' 2>/dev/null; then
+        echo "The app needs PySide6 (Qt for Python): pyside6 on Arch, python3-pyside6 on Fedora."
+        exit 1
+    fi
+    APP="$HOME/.local/lib/snaphatch-app"
+    SHARE="${XDG_DATA_HOME:-$HOME/.local/share}"
+    mkdir -p "$APP/snaphatch_app" "$HOME/.local/bin" "$SHARE/applications"
+    install -m 0755 app/snaphatch-app "$APP/"
+    install -m 0644 app/snaphatch_app/*.py "$APP/snaphatch_app/"
+    ln -sfn "$APP/snaphatch-app" "$HOME/.local/bin/snaphatch-app"
+    install -m 0644 app/snaphatch-app.desktop "$SHARE/applications/"
+    app/make-icons "$SHARE/icons/hicolor"
+    echo "Installed. Start snaphatch from the application menu, or run: snaphatch-app"
+
 # Check dependencies for all modes
 check:
     #!/usr/bin/env bash
@@ -601,7 +618,6 @@ check:
     echo "Notification dependencies:"
     check_cmd notify-send
     check_cmd xdg-open
-    check_cmd xdg-terminal-exec
 
     echo
     echo "Paperless API mode:"
@@ -629,11 +645,7 @@ check:
 
 # Run the tests (no scanner or network needed; uses magick and pdfimages)
 test:
-    bash tests/test-scan.sh
-    bash tests/test-upload.sh
-    bash tests/test-poll.sh
-    bash tests/test-install.sh
-    bash tests/test-cli.sh
+    bash tests/run-all.sh
 
 # Remove snaphatch (and leftovers of an ix500-linux install); your scans stay
 uninstall:
@@ -664,6 +676,12 @@ uninstall:
 
     [ -L "$HOME/.local/bin/snaphatch" ] && rm -f "$HOME/.local/bin/snaphatch"
     rm -rf "$HOME/.local/lib/snaphatch"
+    # The app, if it was installed
+    SHARE="${XDG_DATA_HOME:-$HOME/.local/share}"
+    [ -L "$HOME/.local/bin/snaphatch-app" ] && rm -f "$HOME/.local/bin/snaphatch-app"
+    rm -rf "$HOME/.local/lib/snaphatch-app"
+    rm -f "$SHARE/applications/snaphatch-app.desktop" "$SHARE"/icons/hicolor/*/apps/snaphatch-app.png \
+        "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/snaphatch-app.desktop"
     for f in "$HOME/.local/bin/scan" "$HOME/.local/bin/scan-button-poll"; do
         is_ours "$f" && rm -f "$f"
     done
@@ -695,7 +713,7 @@ uninstall:
         if [ "$REMOVE_CONFIG" = "y" ] || [ "$REMOVE_CONFIG" = "Y" ]; then
             rm -f "$ENV_FILE"
             rmdir "$(dirname "$ENV_FILE")" 2>/dev/null || true
-            ok "Config removed"
+            ok "Config removed (your profiles stay in $(dirname "$ENV_FILE")/profiles)"
         fi
     fi
 
